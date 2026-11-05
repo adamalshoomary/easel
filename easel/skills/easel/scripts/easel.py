@@ -6,8 +6,13 @@ The helper serves the browser script to a signed-in Canvas tab, receives the Can
 and files, plans the notes, writes them, and checks the result.
 
 Commands:
-  start UNITS --canvas URL [--root DIR] [--media] [--tidy] [--no-feedback] [--refresh-feedback]
-  wait
+  run UNITS [--canvas URL] [--root DIR] [--media] [--tidy] [--no-feedback] [--refresh-feedback] [--full] [--agent] [--background]
+      (the whole update in easel's own Chrome, with the saved sign-in; `easel UNITS` is the same command)
+  install [--path yes|no]   (writes the easel command in ~/.easel/bin; asks once about the command path)
+  signin [--canvas URL]   (opens a Chrome window on easel's own profile for the Canvas sign-in; ends bookmark runs)
+  bookmark [--canvas URL]   (bookmark runs from now on: no stored sign-in, one click in the student's own Chrome)
+  start UNITS --canvas URL [--root DIR] [--media] [--tidy] [--no-feedback] [--refresh-feedback] [--full]   (prints RUN: <id>)
+  wait [--run ID]   (without --run: the last run started on this computer)
   viewer-js
   scale --canvas URL --set "7:85,6:75,5:65,4:50"
   rebuild BUNDLE --target DIR
@@ -40,13 +45,13 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "4.5.0"
+VERSION = "5.0.0"
 REPO = "adamalshoomary/easel"
 # Updates come from the latest published release. EASEL_FROM points at another copy of the release files, for tests.
 RELEASE = (os.environ.get("EASEL_FROM") or "https://github.com/" + REPO + "/releases/latest/download").rstrip("/") + "/"
 # A release holds its files flat. This maps each release file to its place in the skill folder.
-KIT_FILES = {"VERSION": "VERSION", "SKILL.md": "SKILL.md", "easel.py": "scripts/easel.py",
-             "scrape.js": "scripts/scrape.js", "viewer.js": "scripts/viewer.js"}
+KIT_FILES = {"VERSION": "VERSION", "SKILL.md": "SKILL.md", "claude-in-chrome.md": "claude-in-chrome.md",
+             "easel.py": "scripts/easel.py", "scrape.js": "scripts/scrape.js", "viewer.js": "scripts/viewer.js"}
 HERE = Path(__file__).resolve().parent     # the scripts folder
 KIT = HERE.parent                          # the skill folder: SKILL.md, VERSION, scripts/
 STATE = Path(os.environ.get("EASEL_HOME") or (Path.home() / ".easel"))
@@ -396,7 +401,8 @@ class Unit:
         self.mode = "update" if target and all((target / d).is_dir() for d in MANAGED[:3]) else "full"
         self.bundle = None
         self.plan = None
-        self.staging = Path(tempfile.mkdtemp(prefix=f"easel-{self.code}-"))
+        self._staging = None
+        self._staging_lock = threading.Lock()
         self.received, self.failed = {}, {}
         self.done = False
         self.error = None
@@ -414,9 +420,53 @@ class Unit:
         self.ledger = None
         self.coverage_line = ""
         self.incomplete, self.frozen, self.raw_status = [], set(), {}
+        self.full_asked = False
+        self._last = None
+        self._last_read = False
+
+    @property
+    def staging(self):
+        """The temporary folder for this run's downloads. It is made when the first file arrives (Q24).
+        Files arrive three at a time, so a lock lets only the first one make the folder (Q28)."""
+        with self._staging_lock:
+            if self._staging is None:
+                self._staging = Path(tempfile.mkdtemp(prefix=f"easel-{self.code}-"))
+            return self._staging
+
+    def drop_staging(self):
+        with self._staging_lock:
+            if self._staging is not None:
+                shutil.rmtree(self._staging, ignore_errors=True)
+                self._staging = None
+
+    def last_data(self):
+        """The last Canvas data for this unit, read once per run, before this run saves its own."""
+        if not self._last_read:
+            self._last, self._last_read = last_bundle(self.code), True
+        return self._last
+
+    def full_reason(self):
+        """Why this run reads everything again, or None when it reads only what changed (Q23)."""
+        if self.full_asked:
+            return "asked"
+        last = self.last_data()
+        when = parse_dt(((last or {}).get("check") or {}).get("full_read_at"))
+        if not last or not last.get("stamps") or not when:
+            return "first"
+        if self.old.get("course_id") and str(self.old["course_id"]) != str(last["course"]["id"]):
+            return "first"
+        if NOW - when > timedelta(days=1):
+            return "daily"
+        return None
 
     def cfg(self):
-        return {"unit": self.code, "course_id": self.old.get("course_id")}
+        c = {"unit": self.code, "course_id": self.old.get("course_id")}
+        why = self.full_reason()
+        if why:
+            c["full"] = why
+        else:
+            c.update(reuse_cfg(self.last_data()))
+        return c
 
 
 def set_origin(url, units=()):
@@ -1106,7 +1156,8 @@ class Planner:
         ci = ["## Course\n*[View on Canvas](%s/courses/%s)*\n\n%s" % (ORIGIN, self.cid, "\n\n".join(info))]
         staff = b.get("staff")
         if staff:
-            rows = ["| Name | Role |", "| --- | --- |"] + [f"| {cell(p['name'])} | {cell(', '.join(p.get('roles') or []))} |"
+            # Canvas lists one person's roles in a different order on each read: sorted, the note changes only when a role does.
+            rows = ["| Name | Role |", "| --- | --- |"] + [f"| {cell(p['name'])} | {cell(', '.join(sorted(p.get('roles') or [])))} |"
                                                          for p in sorted(staff, key=lambda p: (p.get('sortable_name') or p['name']).lower())]
             ci.append("## Teaching staff\n\nNames and roles from Canvas. Canvas does not show staff emails to students; "
                       "look for them on the unit's own pages.\n\n" + "\n".join(rows))
@@ -1157,11 +1208,11 @@ class Planner:
             self.special("inbox", "1 Course Info", "Inbox", secs or ["*No Inbox messages from teaching staff for this unit.*"],
                          lead="Canvas Inbox conversations for this unit that include a message from teaching staff. easel reads them without marking them as read.")
 
-        xp = sorted(b.get("extra_pages") or [], key=lambda p: (not p.get("front_page"), (p.get("title") or "").lower()))
+        xp = sorted(b.get("extra_pages") or [], key=lambda p: (not p.get("front_page"), (p.get("title") or "").lower(), p.get("page_url") or ""))
         if xp:
             self.special("other_pages", "1 Course Info", "Pages not in any module",
                          [self.sec_page(p) + ("\n\n*This is the course home page.*" if p.get("front_page") else "") for p in xp])
-        xd = sorted(b.get("extra_discussions") or [], key=lambda d: d.get("posted_at") or "")
+        xd = sorted(b.get("extra_discussions") or [], key=lambda d: (d.get("posted_at") or "", d.get("id") or 0))
         if xd:
             for d in xd:
                 self.disc_note[d["id"]] = "other_discussions"
@@ -1378,7 +1429,16 @@ class Planner:
                 p = canon
             note["path"] = p if p else canon
             taken.add(str(note["path"]).lower())
-        self.stale = [e for e in ex if e["ours"] and not e["used"]]
+        # A note that today's plan leaves out because its Canvas read failed with nothing earlier to keep stays as it is.
+        frozen = self.u.frozen
+        key_of = {nt.get("path"): nt.get("key") for nt in self.u.old.get("notes", [])}
+        kinds = {"3 Weeks": ("week", "module"), "2 Assessments": ("assessment",)}
+
+        def held(e):
+            rel = e["path"].relative_to(self.T).as_posix()
+            return key_of.get(rel) in frozen or any(k in frozen for k in kinds.get(e["dir"], ()))
+        self.held = [e["path"] for e in ex if e["ours"] and not e["used"] and frozen and held(e)]
+        self.stale = [e for e in ex if e["ours"] and not e["used"] and e["path"] not in self.held]
         self.user_notes = [e["path"] for e in ex if not e["ours"]]
         return self
 
@@ -1438,11 +1498,26 @@ class Planner:
             name, size = clean_file_name(meta["display_name"]), meta.get("size")
             canon = folder / name
             op, rec = old_paths.get(fid), old_recs.get(fid) or {}
+            # Before 5.0.0 easel saved Canvas's web page in place of a locked file. Such a copy is removed (owner,
+            # 2026-10-19), unless the student changed it since easel wrote it. A note left as it was keeps its link.
+            bad = None
+            frozen = note.get("frozen") or note["kind"] in self.u.frozen or note["key"] in self.u.frozen
+            if op and op.exists() and not frozen and web_page(op, meta) and (not rec.get("sha") or file_sha(op) == rec["sha"]):
+                bad, op, rec = op, None, {}
+            if meta.get("locked"):
+                # Canvas gives no download link for a locked file. A copy saved before the lock stays linked.
+                have = op if op and op.exists() else canon if canon != bad and canon.exists() and canon.stat().st_size == size else None
+                self.fplan[fid] = {"action": "locked", "fallback": have, "rec": rec, "web_page": bad}
+                continue
             if op and op.exists():
                 # Canvas's revision is its timestamp and size. The student's edits show as a hash that differs
                 # from the one recorded at download. Before 4.5.0 no hash was recorded: then a size that differs
                 # from the record is the only sign of an edit.
-                remote_changed = rec.get("updated_at") != meta.get("updated_at") or rec.get("size") != size
+                # Canvas cannot replace a file attached to a submission, a comment or an Inbox message. A new attempt
+                # or reply brings a new file id. The document viewer moves updated_at whenever anyone opens such a
+                # file, so for these files only the size counts.
+                fixed = role in ("submission", "feedback", "inbox")
+                remote_changed = rec.get("size") != size or (not fixed and rec.get("updated_at") != meta.get("updated_at"))
                 if not remote_changed:
                     plan = self.tidy_file(op, canon, size) if self.u.tidy else {"action": "reuse", "path": op}
                     plan["rec"] = rec
@@ -1469,11 +1544,11 @@ class Planner:
                 self.fplan[fid] = self.tidy_file(hit, canon, size) if self.u.tidy else {"action": "reuse", "path": hit}
                 continue
             dest = canon
-            if dest.exists() or str(dest).lower() in claimed:
+            if (dest.exists() and dest != bad) or str(dest).lower() in claimed:
                 st, ext = os.path.splitext(name)
                 dest = dest.with_name(f"{st}-{fid}{ext}")
             claimed.add(str(dest).lower())
-            self.fplan[fid] = {"action": "download", "path": dest}
+            self.fplan[fid] = {"action": "download", "path": dest, "web_page": bad}
         return self
 
     def tidy_file(self, cur, canon, size):
@@ -1564,6 +1639,54 @@ def asg_order(a):
 def clean_file_name(name):
     base, ext = os.path.splitext(name or "file")
     return (clean_name(base) or "file") + re.sub(r"[^\w.]", "", ext)[:12]
+
+
+def web_page(path: Path, meta):
+    """True when the bytes at path are a web page and Canvas says the file is a different size and not text.
+    Canvas sends a web page, such as the Dashboard or a sign-in page, when it does not send the file (Q24)."""
+    ct = (meta.get("content_type") or "").lower()
+    if "html" in ct or ct.startswith("text/") or (meta.get("display_name") or "").lower().endswith((".htm", ".html")):
+        return False
+    try:
+        if meta.get("size") is not None and Path(lp(path)).stat().st_size == meta["size"]:
+            return False
+        with open(lp(path), "rb") as f:
+            head = f.read(1024)
+    except OSError:
+        return False
+    return head.lstrip(b"\xef\xbb\xbf \t\r\n").lower().startswith((b"<!doctype html", b"<html"))
+
+
+def lock_text(meta):
+    """Why Canvas holds a file back: "locked on Canvas until Fri 23 Oct 2026, 17:00" (owner, 2026-10-19)."""
+    when = parse_dt(meta.get("unlock_at"))
+    if when and when > NOW:
+        return f"locked on Canvas until {fmt_day(meta['unlock_at'])}"
+    why = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", meta.get("lock_explanation") or "")).strip().rstrip(".")
+    return "locked on Canvas" + (f": {why}" if why else "")
+
+
+# A download that failed for a reason that may pass on the next run says INCOMPLETE in the chat (owner, 2026-10-19).
+# Canvas's own refusals (403, 404) and a file with no download link show in the coverage list only.
+DOWNLOAD_FAILURES = {"web page": "Canvas sent a web page in place of the file", "no link": "Canvas gave no download link"}
+
+
+def download_text(status):
+    if status in DOWNLOAD_FAILURES:
+        return DOWNLOAD_FAILURES[status]
+    try:
+        return status_text(int(status))
+    except (TypeError, ValueError):
+        return str(status)
+
+
+def download_may_pass(status):
+    if status == "web page":
+        return True
+    try:
+        return temporary(int(status))
+    except (TypeError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------- transcripts
@@ -1746,6 +1869,16 @@ def _paras(node, tag):
     return out
 
 
+def slide_title(t, n=80):
+    """A slide heading of at most n characters. A longer line ends after its last whole word, with "…"."""
+    if len(t) <= n:
+        return t
+    cut = t[:n - 1]
+    if not t[n - 1].isspace() and " " in cut:
+        cut = cut[:cut.rindex(" ")]
+    return (cut.rstrip(" .,;:") or cut) + "…"
+
+
 def pptx_text(path: Path):
     """Markdown for a PowerPoint deck: one heading per slide, the slide's text, then its speaker notes."""
     with zipfile.ZipFile(path) as z:
@@ -1770,13 +1903,17 @@ def pptx_text(path: Path):
                 ps = _paras(sp, "a")
                 if ps:
                     body.append("\n".join(ps))
-            for tbl in slide.iter(f"{{{NS['a']}}}tbl"):
-                for tr in tbl.findall("a:tr", NS):
-                    cells = [" ".join(_paras(tc, "a")) for tc in tr.findall("a:tc", NS)]
-                    body.append("| " + " | ".join(cell(c) for c in cells) + " |")
-            title = body[0].split("\n")[0] if body else ""
-            head = f"## Slide {i}" + (f": {title[:80]}" if title and len(title) <= 120 else "")
-            rest = body[1:] if body and title == body[0] else body
+            tables = []
+            for tbl in slide.iter(f"{{{NS['a']}}}tbl"):     # one Markdown table: the first row is the header row
+                rows = [[cell(" ".join(_paras(tc, "a"))) for tc in tr.findall("a:tc", NS)] for tr in tbl.findall("a:tr", NS)]
+                n = max((len(r) for r in rows), default=0)
+                if n:
+                    rows.insert(1, ["---"] * n)
+                    tables.append("\n".join("| " + " | ".join(r + [""] * (n - len(r))) + " |" for r in rows))
+            title = body[0].split("\n")[0] if body else ""   # the title comes from a text shape, never from a table
+            head = f"## Slide {i}" + (f": {slide_title(title)}" if title else "")
+            whole = len(title) <= 80                          # a longer first line stays in full under its cut heading
+            rest = (body[1:] if body and title == body[0] and whole else body) + tables
             notes = []
             srels = _rels(z, re.sub(r"slides/(slide\d+\.xml)$", r"slides/_rels/\1.rels", name))
             for tgt in srels.values():
@@ -1790,7 +1927,7 @@ def pptx_text(path: Path):
             if notes:
                 text += ("\n\n" if text else "") + "**Speaker notes**\n\n" + "\n\n".join(notes)
             parts.append(head + ("\n\n" + text if text else ""))
-            words_n += words(text) + words(title)
+            words_n += words(text) + (words(title) if whole else 0)
         return "\n\n".join(parts) + "\n", len(order), words_n
 
 
@@ -1842,20 +1979,26 @@ def file_text_doc(unit, fid, meta, src: Path, kind):
     return fm, text, n_slides, n_words
 
 
+def local_copy(p, fid, received):
+    """The file a note links for one file plan: this run's copy, or the last good copy when the new one did not
+    arrive or Canvas locked the file. None when the note links Canvas."""
+    if p.get("action") == "reuse" or (p.get("action") == "download" and fid in received):
+        return Path(p["path"])
+    if p.get("fallback") and Path(p["fallback"]).exists():
+        return Path(p["fallback"])
+    return None
+
+
 def plan_texts(unit, P):
     """After the files are on disk: read each PowerPoint and Word course file and plan its text file."""
     files = unit.bundle.get("files") or {}
     claimed = set()
     for fid, p in P.fplan.items():
-        if p.get("action") not in ("reuse", "download") or not p.get("path"):
-            continue
-        if p["action"] == "download" and fid not in unit.received:
-            continue
         meta = files.get(fid) or {}
         if meta.get("role") in ("submission", "feedback", "inbox"):
             continue
-        src = Path(p["path"])
-        kind = TEXT_EXT.get(src.suffix.lower())
+        src = local_copy(p, fid, unit.received)
+        kind = TEXT_EXT.get(src.suffix.lower()) if src else None
         if not kind or not src.exists():
             continue
         note = P.file_refs.get(fid)
@@ -1886,16 +2029,16 @@ def resolve_links(text, note_dir: Path, planner: Planner, received):
         p = planner.fplan.get(fid, {})
         label = label or meta.get("display_name") or f"file {fid}"
         label = label.replace("[", "(").replace("]", ")").replace("\n", " ")
-        ok = p.get("action") == "reuse" or (p.get("action") == "download" and fid in received)
-        if not ok and p.get("fallback") and Path(p["fallback"]).exists():
-            return f"[{label}]({link_path(note_dir, Path(p['fallback']))})"
-        if ok:
+        path = local_copy(p, fid, received)
+        if path:
             x = planner.xplan.get(fid) or {}
             extra = ""
             if x and not x.get("missing"):
                 what = "slide text" if x.get("kind") == "slides" else "text"
                 extra = f" · [{what}]({link_path(note_dir, Path(x['path']))})"
-            return f"[{label}]({link_path(note_dir, Path(p['path']))}){extra}"
+            return f"[{label}]({link_path(note_dir, path)}){extra}"
+        if p.get("action") == "locked":
+            return f"[{label}]({ORIGIN}/courses/{planner.cid}/files/{fid}) ({lock_text(meta)})"
         return f"[{label}]({ORIGIN}/courses/{planner.cid}/files/{fid})"
 
     def rep_note(m):
@@ -2248,6 +2391,16 @@ def finalize(unit: Unit, phase="main"):
                 os.rename(src, tmp)
                 os.rename(tmp, dst)
                 res["renamed"] += 1
+        res["web_pages"] = []
+        for p in P.fplan.values():
+            bad = p.get("web_page")
+            if bad and Path(bad).is_file():
+                Path(bad).unlink()
+                res["web_pages"].append(Path(bad).relative_to(T).as_posix())
+                try:
+                    Path(bad).parent.rmdir()       # the folder easel made for it, when nothing else is in it
+                except OSError:
+                    pass
         for fid, src in unit.received.items():
             p = P.fplan[fid]
             dest = Path(p["path"])
@@ -2258,6 +2411,8 @@ def finalize(unit: Unit, phase="main"):
                 p["path"] = dest
             p["sha"] = file_sha(Path(src))
             os.replace(lp(src), lp(dest)) if p.get("replace") and dest.exists() else shutil.move(str(src), lp(dest))
+        unit.drop_staging()
+        failed_downloads(unit, P)
         plan_texts(unit, P)
     old_notes = {x.get("path"): x for x in unit.old.get("notes", [])}
     targets = P.notes if phase == "main" else [n for n in P.notes if n.get("asg_id") in unit.feedback_asg]
@@ -2281,6 +2436,10 @@ def finalize(unit: Unit, phase="main"):
                 res["edited"].append(n["path"].name)
         elif st in ("written", "new") and phase == "main":
             res["written" if st == "written" else "new"].append(n["path"].name)
+    # The records of held notes stay in the manifest, in both phases, so the next run still knows easel wrote them.
+    held = [old_notes[r] for r in (x.relative_to(T).as_posix() for x in getattr(P, "held", [])) if r in old_notes]
+    for x in getattr(P, "held", []) if phase == "main" else []:
+        res.setdefault("frozen", []).append(x.name)
     if phase == "main":
         write_generated(unit, P, P.tplan, "transcripts")
         write_generated(unit, P, P.xplan, "texts")
@@ -2310,7 +2469,8 @@ def finalize(unit: Unit, phase="main"):
         "version": 4, "easel": VERSION, "canvas": ORIGIN, "course_id": b["course"]["id"], "course_name": b["course"]["name"],
         "course_code": b["course"].get("course_code"), "scraped": TODAY, "scraped_at": b.get("scraped_at"),
         "notes": [{"key": n["key"], "path": Path(n["path"]).relative_to(T).as_posix(), "module_ids": n.get("module_ids") or [],
-                   "sections": n.get("count", 0), "sha": n.get("gen_sha"), **({"edited": True} if n.get("edited") else {})} for n in P.notes + [index_note]],
+                   "sections": n.get("count", 0), "sha": n.get("gen_sha"), **({"edited": True} if n.get("edited") else {})} for n in P.notes + [index_note]]
+                 + held,
         "modules": [{"id": m["id"], "name": m["name"], "items": [{"key": it.get("page_url") or f"{it['type']}:{it.get('content_id')}",
                      "type": it["type"], "title": it["title"], "updated_at": it.get("updated_at")} for it in m["items"] if it["type"] != "SubHeader"]}
                     for m in b.get("modules") or []],
@@ -2336,6 +2496,18 @@ def finalize(unit: Unit, phase="main"):
     write_text(T / ".easel" / "report.txt", unit.report + "\n")
     unit.summary = "\n".join(summary_lines)
     unit.done = True
+
+
+def failed_downloads(unit, P):
+    """Add one INCOMPLETE line for the downloads that may work on the next run (owner, 2026-10-19)."""
+    fids = [fid for fid, st in unit.failed.items() if download_may_pass(st) and fid in P.fplan]
+    if not fids:
+        return
+    why = sorted({download_text(unit.failed[fid]) for fid in fids})
+    kept = sum(1 for fid in fids if local_copy(P.fplan[fid], fid, unit.received))
+    parts = ([f"{kept} last good cop{'ies' if kept != 1 else 'y'} kept"] if kept else []) + \
+            ([f"{len(fids) - kept} linked to Canvas"] if len(fids) > kept else [])
+    unit.incomplete.append(f"{len(fids)} file{'s' if len(fids) != 1 else ''} did not download ({'; '.join(why)}): " + ", ".join(parts))
 
 
 def file_records(unit, P):
@@ -2594,7 +2766,13 @@ def build_ledger(unit, P):
             else:
                 row("file", name, found, "file", "saved")
         elif act == "download":
-            row("file", name, found, "refused", f"download failed: {unit.failed.get(fid, '?')}")
+            kept = "; the last good copy stays linked" if local_copy(p, fid, unit.received) else ""
+            row("file", name, found, "refused", f"download failed: {download_text(unit.failed.get(fid, '?'))}{kept}")
+        elif act == "locked":
+            if local_copy(p, fid, unit.received):
+                row("file", name, found, "file", f"saved before; {lock_text(meta)}")
+            else:
+                row("file", name, found, "refused", lock_text(meta))
         elif act == "dead":
             row("file", name, found, "refused", f"HTTP {p.get('status') or '?'}")
         elif act == "image":
@@ -2763,7 +2941,7 @@ def full_report(unit, changes):
     res = unit.result
     L = [f"== {unit.code} | {c['id']} {c['name']} | easel {VERSION} | {datetime.now().strftime('%Y-%m-%d %H:%M')}",
          f"notes: {len(P.notes)} ({len(res.get('new', []))} new, {len(res.get('written', []))} updated) | words {sum(words(chr(10).join(s for _, s in n['secs'] if s)) for n in P.notes):,}",
-         f"files: {len(unit.received)} downloaded, {acts.get('reuse', 0)} already here, {len(unit.failed)} failed, {acts.get('dead', 0)} gone from Canvas, "
+         f"files: {len(unit.received)} downloaded, {acts.get('reuse', 0)} already here, {len(unit.failed)} failed, {acts.get('locked', 0)} locked, {acts.get('dead', 0)} gone from Canvas, "
          f"{acts.get('image', 0)} images and {acts.get('media', 0)} video, audio or large files left as Canvas links"]
     if res.get("written") and len(res["written"]) <= 12:
         L.append("notes updated: " + ", ".join(res["written"]))
@@ -2795,7 +2973,12 @@ def full_report(unit, changes):
         elif p.get("fallback") and fid not in unit.received:
             L.append(f"  file changed on Canvas but the new version did not download; the old copy stays linked: {Path(p['fallback']).relative_to(T).as_posix()}")
     if unit.failed:
-        L.append("  failed downloads (left as Canvas links): " + ", ".join(f"{(b.get('files') or {}).get(k, {}).get('display_name', k)} [{v}]" for k, v in unit.failed.items()))
+        L.append("  failed downloads: " + ", ".join(f"{(b.get('files') or {}).get(k, {}).get('display_name', k)} [{download_text(v)}]" for k, v in unit.failed.items()))
+    locked = [(b.get("files") or {}).get(k, {}) for k, p in P.fplan.items() if p["action"] == "locked"]
+    if locked:
+        L.append("  locked on Canvas: " + ", ".join(f"{m.get('display_name')} [{lock_text(m)}]" for m in locked))
+    if res.get("web_pages"):
+        L.append("  removed copies of a Canvas web page that an earlier run saved in place of a file: " + ", ".join(res["web_pages"]))
     if changes:
         for k, label in (("announcements", "new announcements"), ("marks", "marks released"), ("modules", "new modules")):
             if changes.get(k):
@@ -2850,6 +3033,11 @@ def full_report(unit, changes):
         L += ["  PERSONAL TEXT CHANGED " + x for x in res["personal_changed"]]
     if P.user_notes:
         L.append("your own notes inside easel folders (left alone): " + ", ".join(p.name for p in P.user_notes))
+    chk = b.get("check")
+    if isinstance(chk, dict):
+        reused = ", ".join(f"{v} {REUSED_NAMES[k][v != 1]}" for k, v in (chk.get("reused") or {}).items() if k in REUSED_NAMES)
+        L.append(f"check: {check_text(b)}" + (f" ({FULL_REASONS.get(chk.get('reason'), chk.get('reason'))})" if chk.get("reason") else "")
+                 + (f"; from the last run, unchanged on Canvas: {reused}" if reused else ""))
     L.append(f"time: fetch {b.get('fetch_ms', 0) / 1000:.1f}s, files {unit.timing.get('files_s', 0)}s, build {unit.timing.get('build_s', 0)}s")
     return "\n".join(L)
 
@@ -3026,35 +3214,205 @@ def item_key(it):
     return it.get("page_url") or f"{it['type']}:{it.get('content_id')}"
 
 
+# ---------------------------------------------------------------- repeat runs read only what changed (Q23)
+# The browser records a last-changed time for each page, quiz and discussion reply list in `stamps`:
+# {key: {"s": time, "b": [Canvas addresses of the texts it made]}}. The next run sends the times back.
+# A text whose time has not moved is marked `reused`, and reuse_last() fills it in from the last data.
+REUSE_FIELDS = {"Page": ("title", "updated_at", "body_md", "locked", "lock_explanation"),
+                "Quiz": ("updated_at", "quiz", "body_md", "locked", "lock_explanation", "attempts")}
+FULL_REASONS = {"asked": "you asked for one", "first": "no change times from an earlier run",
+                "daily": "the last full read is more than a day old", "no change times": "Canvas gave no change times",
+                "another course": "Canvas returned another course"}
+REUSED_NAMES = {"page": ("page", "pages"), "quiz": ("quiz", "quizzes"), "replies": ("reply list", "reply lists"),
+                "transcript": ("subtitle track", "subtitle tracks"), "tool": ("tool name", "tool names"),
+                "missing": ("text not found in the last data", "texts not found in the last data")}
+
+
+def complete(x):
+    return bool(x) and x.get("status") in (None, 200) and not x.get("kept_from") and not x.get("locked")
+
+
+def reusable_keys(last):
+    """Texts in the last data that are whole: read in full, not locked, not kept from an earlier run. A reply list
+    that Canvas refused (403, 404) counts as whole: the refusal is Canvas's answer, as in keep_previous()."""
+    keys = set()
+    replies_ok = lambda r: bool(r) and r.get("status") is not None and not temporary(r.get("status")) and not r.get("kept_from")
+    for m in last.get("modules") or []:
+        if m.get("frozen") or m.get("kept_from") or temporary(m.get("items_status")):
+            continue
+        for it in m.get("items") or []:
+            if it.get("type") == "Discussion" and it.get("status") in (None, 200) and not it.get("kept_from") and replies_ok(it.get("replies")):
+                keys.add(f"disc:{it.get('content_id')}")     # a topic closed to new replies still shows them
+            if not complete(it):
+                continue
+            if it.get("type") == "Page" and it.get("page_url") and "body_md" in it:
+                keys.add("page:" + it["page_url"])
+            elif it.get("type") == "Quiz" and "body_md" in it:
+                a = it.get("attempts") or {}
+                if a.get("status") == 200 and not a.get("kept_from") and all(x.get("questions_status") == 200 for x in a.get("attempts") or []):
+                    keys.add(f"quiz:{it.get('content_id')}")
+    for pg in last.get("extra_pages") or []:
+        if complete(pg) and "body_md" in pg:
+            keys.add("page:" + pg["page_url"])
+    for d in last.get("extra_discussions") or []:
+        if replies_ok(d.get("replies")):
+            keys.add(f"disc:{d['id']}")
+    return keys
+
+
+def reuse_cfg(last):
+    """What the browser needs to skip a text: its last time, and the files, videos and tool links in it."""
+    stamps, refs = last.get("stamps") or {}, last.get("refs") or {}
+    prev = {}
+    for key in sorted(reusable_keys(last)):
+        st = stamps.get(key)
+        if not isinstance(st, dict) or not st.get("s"):
+            continue
+        rs = [r for b in st.get("b") or [] for r in refs.get(b) or []]
+        prev[key] = {"s": st["s"],
+                     "f": sorted({str(r["id"]) for r in rs if r.get("kind") == "file"}),
+                     "m": [[r["id"], r.get("title") or "Video"] for r in rs if r.get("kind") == "media"],
+                     "t": sorted({r["id"] for r in rs if r.get("kind") == "lti" and "lookup_uuid=" in str(r.get("id"))})}
+    return {"prev": prev, "last_course": (last.get("course") or {}).get("id"),
+            "media_done": sorted(k for k, m in (last.get("media") or {}).items() if m.get("status") == 200 and not m.get("kept_from")),
+            "tools_done": sorted(u for u, t in (last.get("tools") or {}).items() if t.get("status") == 200 and t.get("host"))}
+
+
+def reuse_last(unit, bundle):
+    """Fill in the texts, transcripts and tool names that the browser did not read again, from the last data.
+    Sets the time of the last full read. A bundle without a `check` (from before Q23) is left as it is."""
+    chk = bundle.get("check")
+    if not isinstance(chk, dict):
+        return bundle
+    old = unit.last_data() or {}
+    o_items = {}
+    for m in old.get("modules") or []:
+        for it in m.get("items") or []:
+            o_items.setdefault(item_key(it), it)
+    o_pages = {pg.get("page_url"): pg for pg in old.get("extra_pages") or []}
+    o_disc = {d.get("id"): d for d in old.get("extra_discussions") or []}
+    o_stamps = old.get("stamps") or {}
+    bases, n = set(), {"page": 0, "quiz": 0, "replies": 0, "transcript": 0, "tool": 0, "missing": 0}
+
+    def took(key, kind):
+        bases.update((o_stamps.get(key) or {}).get("b") or [])
+        n[kind] += 1
+
+    def replies_of(holder, o, key):
+        r = holder.get("replies")
+        if isinstance(r, dict) and r.get("reused"):
+            if o and (o.get("replies") or {}).get("status") is not None and not temporary(o["replies"]["status"]):
+                holder["replies"] = o["replies"]
+                took(key, "replies")
+            else:
+                holder["replies"] = {"status": 0, "entries": []}
+                n["missing"] += 1
+
+    for m in bundle.get("modules") or []:
+        for it in m.get("items") or []:
+            o = o_items.get(item_key(it))
+            if it.pop("reused", None):
+                key = "page:" + it["page_url"] if it.get("type") == "Page" else f"quiz:{it.get('content_id')}"
+                if o is None:
+                    it["status"] = 0
+                    n["missing"] += 1
+                    continue
+                for f in REUSE_FIELDS.get(it.get("type"), ()):
+                    if f in o:
+                        it[f] = o[f]
+                took(key, it["type"].lower())
+            if it.get("type") == "Discussion":
+                replies_of(it, o, f"disc:{it.get('content_id')}")
+    pages = []
+    for pg in bundle.get("extra_pages") or []:
+        if pg.get("reused"):
+            o = o_pages.get(pg.get("page_url"))
+            if o is None:
+                pg = {"page_url": pg.get("page_url"), "title": pg.get("page_url"), "status": 0, "locked": True}
+                n["missing"] += 1
+            else:
+                pg = dict(o)
+                took("page:" + pg["page_url"], "page")
+        pages.append(pg)
+    if "extra_pages" in bundle:
+        bundle["extra_pages"] = pages
+    for d in bundle.get("extra_discussions") or []:
+        replies_of(d, o_disc.get(d.get("id")), f"disc:{d.get('id')}")
+    # The texts' links, videos, tools and word counts, from the same last data
+    o_refs, refs = old.get("refs") or {}, bundle.setdefault("refs", {})
+    cov, o_cov = bundle.get("coverage") or {}, old.get("coverage") or {}
+    by, o_by = cov.get("by"), o_cov.get("by") or {}
+    for b in bases:
+        if b in o_refs:
+            refs[b] = o_refs[b]
+        if isinstance(by, dict) and b in o_by:
+            by[b] = o_by[b]
+    if isinstance(by, dict) and bases:
+        cov["pages"] = [x for x in cov.get("pages") or [] if x.get("url") not in bases] + [x for x in o_cov.get("pages") or [] if x.get("url") in bases]
+        cov["words"], cov["missing"] = sum(v[0] for v in by.values()), sum(v[1] for v in by.values())
+    o_media, o_tools = old.get("media") or {}, old.get("tools") or {}
+    for k, m in list((bundle.get("media") or {}).items()):
+        if m.get("reused"):
+            kind, _, mid = k.partition(":")
+            o = o_media.get(k)
+            bundle["media"][k] = dict(o, title=m.get("title") or o.get("title")) if o else \
+                {"kind": "attachment" if kind == "att" else "object", "id": mid, "title": m.get("title"), "status": 0, "tracks": []}
+            n["transcript" if o else "missing"] += 1
+    for u, t in list((bundle.get("tools") or {}).items()):
+        if t.get("reused"):
+            bundle["tools"][u] = dict(o_tools[u]) if u in o_tools else {"status": 0, "host": None}
+            n["tool" if u in o_tools else "missing"] += 1
+    if chk.get("mode") == "full":
+        chk["full_read_at"] = chk.get("full_read_at") or bundle.get("scraped_at")
+    else:
+        chk["full_read_at"] = (old.get("check") or {}).get("full_read_at")
+    if any(n.values()) or "reused" not in chk:
+        chk["reused"] = {k: v for k, v in n.items() if v}
+    return bundle
+
+
+def check_text(bundle):
+    """The summary's words for how this run checked Canvas."""
+    chk = (bundle or {}).get("check")
+    if not isinstance(chk, dict):
+        return ""
+    if chk.get("mode") == "changed":
+        return f"checked by last-changed times, last full read {fmt_dt(chk.get('full_read_at'))}"
+    return "full read"
+
+
 # Week and module notes carry assessment cards with the mark, so they wait too when marks are unknown.
 SECTION_NOTES = {"assignments": ("assessment", "grades", "index", "week", "module"), "submissions": ("assessment", "grades", "index", "week", "module"),
                  "assignment_groups": ("grades", "index", "assessment"), "grading_scheme": ("grades",), "announcements": ("announcements",),
                  "inbox": ("inbox",), "staff": ("course_info",), "course": ("course_info",), "events": ("course_info",),
-                 "groups": ("course_info",), "pages": ("other_pages",), "discussions": ("other_discussions",),
+                 "groups": ("course_info",), "pages": ("other_pages",), "front_page": ("other_pages",), "discussions": ("other_discussions",),
                  "files": ("course_files",), "modules": ("week", "module")}
 SECTION_NAMES = {"modules": "the module list", "assignments": "the assessment list", "submissions": "your submissions and marks",
                  "assignment_groups": "the assessment groups", "grading_scheme": "the grade scale", "announcements": "the announcements",
                  "inbox": "the Inbox", "staff": "the teaching staff", "course": "the course details", "events": "the calendar",
-                 "groups": "your groups", "pages": "the page list", "discussions": "the discussion list", "files": "the file list"}
+                 "groups": "your groups", "pages": "the page list", "front_page": "the course home page", "discussions": "the discussion list",
+                 "files": "the file list"}
+# The pages that no module links to come from two reads: the page list and the course home page. QUT refuses the
+# list, so the home page read alone gives that note there (Q27 t11: the home page read failed, and the note was removed).
+PAGE_READS = ("pages", "front_page")
 
 
 def keep_previous(unit, bundle):
     """Q12: a read that failed today keeps what the last good read gave. Sets unit.incomplete (lines for the
     summary) and unit.frozen (note kinds and keys to leave as they are, because no earlier data exists)."""
-    old = last_bundle(unit.code)
+    old = unit.last_data()
     when = (fmt_date((old or {}).get("scraped_at")) or "the last run") if old else None
+    old_when = (old or {}).get("kept_from") or {}     # a section the last run had kept from an earlier run
     status = bundle.get("api_status") or {}
     old_status = (old or {}).get("api_status") or {}
     lines, frozen = [], set()
     failed = [k for k, v in status.items() if temporary(v)]
 
     def good(sec):
+        if sec in PAGE_READS:
+            # A refused list (QUT's 404) is a complete answer too. The home page may have given the pages.
+            return old is not None and not any(temporary(old_status.get(k)) for k in PAGE_READS)
         return old is not None and old_status.get(sec) in (None, 200)
-
-    def take_files(roles):
-        for fid, meta in (old.get("files") or {}).items():
-            if meta.get("role") in roles:
-                bundle.setdefault("files", {}).setdefault(fid, meta)
 
     kept_sections = []
     for sec in failed:
@@ -3062,19 +3420,16 @@ def keep_previous(unit, bundle):
         if good(sec):
             if sec == "modules":
                 bundle["modules"] = old.get("modules") or []
-                for k in ("refs", "media", "tools"):
-                    bundle[k] = {**(old.get(k) or {}), **(bundle.get(k) or {})}
+                bundle["stamps"] = {**(old.get("stamps") or {}), **(bundle.get("stamps") or {})}
             elif sec == "assignments":
                 bundle["assignments"] = old.get("assignments") or []
                 bundle["feedback_candidates"] = old.get("feedback_candidates") or []
-                take_files(("submission", "feedback"))
             elif sec == "submissions":
                 by_id = {a["id"]: a for a in old.get("assignments") or []}
                 for a in bundle.get("assignments") or []:
                     if a["id"] in by_id:
                         a["submission"] = by_id[a["id"]].get("submission")
                 bundle["feedback_candidates"] = old.get("feedback_candidates") or []
-                take_files(("submission", "feedback"))
             elif sec == "grading_scheme":
                 bundle.setdefault("course", {})["grading_scheme"] = (old.get("course") or {}).get("grading_scheme")
             elif sec == "course":
@@ -3085,18 +3440,20 @@ def keep_previous(unit, bundle):
                 bundle["group_weights"] = old.get("group_weights", bundle.get("group_weights"))
             elif sec == "inbox":
                 bundle["inbox"], bundle["inbox_skipped"] = old.get("inbox") or [], old.get("inbox_skipped") or []
-                take_files(("inbox",))
-            elif sec == "pages":
-                bundle["extra_pages"] = old.get("extra_pages") or []
+            elif sec in PAGE_READS:
+                bundle["extra_pages"] = merged_pages(bundle.get("extra_pages"), old.get("extra_pages"))
             elif sec == "discussions":
                 bundle["extra_discussions"] = old.get("extra_discussions") or []
             elif sec == "files":
                 bundle["extra_files"] = old.get("extra_files") or []
             else:
                 bundle[sec] = old.get(sec)
-            kept_sections.append(f"{name} ({status_text(status[sec])}): kept from {when}")
+            if sec in PAGE_READS and old_status.get(sec) not in (None, 200):
+                status[sec] = old_status[sec]       # Canvas refused this read last time: keep the refusal, there is no list to keep
+                continue
+            kept_sections.append(f"{name} ({status_text(status[sec])}): kept from {old_when.get(sec) or when}")
             status[sec] = 200
-            bundle.setdefault("kept_from", {})[sec] = when
+            bundle.setdefault("kept_from", {})[sec] = old_when.get(sec) or when
         else:
             frozen.update(SECTION_NOTES.get(sec, ()))
             lines.append(f"{name} ({status_text(status[sec])}): nothing earlier to keep, so the notes it feeds were left as they were")
@@ -3113,7 +3470,7 @@ def keep_previous(unit, bundle):
             om = old_mods.get(m["id"])
             if om and not temporary(om.get("items_status")):
                 m["items"], m["items_status"] = om.get("items") or [], 200
-                m["kept_from"] = when
+                m["kept_from"] = om.get("kept_from") or when
                 n_kept += 1
             else:
                 m["frozen"] = True
@@ -3123,7 +3480,7 @@ def keep_previous(unit, bundle):
             if temporary(it.get("status")):
                 o = old_items.get(item_key(it))
                 if o and not temporary(o.get("status")):
-                    m["items"][i] = dict(o, id=it.get("id"), html_url=it.get("html_url") or o.get("html_url"), kept_from=when)
+                    m["items"][i] = dict(o, id=it.get("id"), html_url=it.get("html_url") or o.get("html_url"), kept_from=o.get("kept_from") or when)
                     n_kept += 1
                 else:
                     m["frozen"] = True
@@ -3132,12 +3489,18 @@ def keep_previous(unit, bundle):
             o = old_items.get(item_key(it)) or {}
             for part in ("replies", "attempts"):
                 if temporary((it.get(part) or {}).get("status")) and o.get(part) and not temporary(o[part].get("status")):
-                    it[part] = dict(o[part], kept_from=when)
+                    it[part] = dict(o[part], kept_from=o[part].get("kept_from") or when)
                     n_kept += 1
+    old_pages = {p.get("page_url"): p for p in (old or {}).get("extra_pages") or []}
+    for i, pg in enumerate(bundle.get("extra_pages") or []):
+        o = old_pages.get(pg.get("page_url"))
+        if temporary(pg.get("status")) and o and not temporary(o.get("status")):
+            bundle["extra_pages"][i] = dict(o, kept_from=o.get("kept_from") or when)
+            n_kept += 1
     for key, m in list((bundle.get("media") or {}).items()):
         o = ((old or {}).get("media") or {}).get(key)
         if temporary(m.get("status")) and o and not temporary(o.get("status")):
-            bundle["media"][key] = dict(o, kept_from=when)
+            bundle["media"][key] = dict(o, kept_from=o.get("kept_from") or when)
             n_kept += 1
     for fid, meta in list((bundle.get("files") or {}).items()):
         o = ((old or {}).get("files") or {}).get(fid)
@@ -3148,6 +3511,8 @@ def keep_previous(unit, bundle):
         o = ((old or {}).get("tools") or {}).get(u)
         if temporary(t.get("status")) and o and o.get("host"):
             bundle["tools"][u] = dict(o)
+    if old and (kept_sections or n_kept):
+        carry_last(bundle, old)
     if n_kept:
         lines.append(f"{n_kept} item{'s' if n_kept != 1 else ''} did not load today: kept from {when}")
     if n_frozen:
@@ -3156,8 +3521,60 @@ def keep_previous(unit, bundle):
     return bundle
 
 
+def merged_pages(today, last):
+    """The pages that no module links to after a failed page read: today's pages, then each page from the last good
+    read that today's reads did not give."""
+    today = list(today or [])
+    seen = {p.get("page_url") for p in today}
+    return today + [p for p in last or [] if p.get("page_url") not in seen]
+
+
+TRANSCRIPT_ANY = re.compile(r"TRANSCRIPT:(att|obj):([\w-]+)")
+
+
+def carry_last(bundle, old):
+    """Q24: a text kept from the last data keeps what it points at. The browser did not read the text today, so it
+    read none of its files, videos and tool links either. Their details come from the same last data: the notes keep
+    their local file links, transcripts and tool names, and the coverage list keeps their rows."""
+    refs = bundle.setdefault("refs", {})
+    read = set((bundle.get("coverage") or {}).get("by") or {}) | set(refs)     # the Canvas address of every text read today
+    for addr, rs in (old.get("refs") or {}).items():
+        if addr not in read:
+            refs[addr] = rs
+    texts = {k: v for k, v in bundle.items() if k not in ("files", "media", "tools", "stamps", "coverage")}
+    flat = json.dumps(texts, ensure_ascii=False)
+    fids = set(re.findall(r"\(FILE:(\d+)\)", flat))
+
+    def walk(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("attachments", "files", "extra_files") and isinstance(v, list):
+                    fids.update(str(i) for i in v if isinstance(i, (str, int)))
+                elif k == "file_id" and v:
+                    fids.add(str(v))
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(texts)
+    files, o_files = bundle.setdefault("files", {}), old.get("files") or {}
+    for fid in fids:
+        if fid in o_files and (fid not in files or temporary(files[fid].get("status"))):
+            files[fid] = dict(o_files[fid])
+    media, o_media = bundle.setdefault("media", {}), old.get("media") or {}
+    for kind, mid in TRANSCRIPT_ANY.findall(flat):
+        if f"{kind}:{mid}" not in media and f"{kind}:{mid}" in o_media:
+            media[f"{kind}:{mid}"] = dict(o_media[f"{kind}:{mid}"])
+    tools, o_tools = bundle.setdefault("tools", {}), old.get("tools") or {}
+    for url, t in o_tools.items():
+        if url not in tools and url in flat:
+            tools[url] = dict(t)
+
+
 def plan_unit(unit: Unit, bundle):
     unit.raw_status = dict(bundle.get("api_status") or {})
+    bundle = reuse_last(unit, bundle)
     bundle = keep_previous(unit, bundle)
     unit.bundle = bundle
     if unit.target is None:
@@ -3166,6 +3583,8 @@ def plan_unit(unit: Unit, bundle):
         unit.target.mkdir(parents=True, exist_ok=True)
         unit.mode = "full"
     check_identity(unit, bundle)
+    # What the next run starts from: this run's data with the reused texts and the kept sections filled in.
+    unit.bundle_json = json.dumps(bundle, ensure_ascii=False)
     P = Planner(unit, bundle).build().assign_paths()
     P.plan_files()
     P.plan_transcripts()
@@ -3196,16 +3615,20 @@ class Run:
 
 
 class Server:
-    def __init__(self, units, port, run: Run):
+    def __init__(self, units, port, run: Run, bookmark=False):
         self.units = {u.code: u for u in units}
         self.port = port
         self.run = run
+        self.bookmark = bookmark    # a bookmark run answers the bookmark's question on /bookmark (Q29)
+        self.bookmark_seen = None   # the id of the bookmark that started the run, to tell an old bookmark
         self.last = time.time()
         self.connected = False
         self.all_done = threading.Event()
         self.logs = []
         self.t_files = {}
         self.viewer_expected = []
+        self.busy = 0          # units writing their notes now: a cancel waits for them
+        self.busy_lock = threading.Lock()
 
     def all_finished(self):
         return all(u.done or u.error for u in self.units.values())
@@ -3245,11 +3668,20 @@ class Server:
             def do_GET(self):
                 S.last = time.time()
                 url = urllib.parse.urlparse(self.path)
+                q = dict(urllib.parse.parse_qsl(url.query))
                 if url.path == "/health":
                     return self.reply(200, "ok")
+                if url.path == "/bookmark" and S.bookmark and self.headers.get("Origin") == ORIGIN:
+                    # The bookmark asks every port. Only a bookmark run answers, so a click never starts another kind of run.
+                    return self.reply(200, json.dumps({"easel": "bookmark", "run": S.run.id, "units": list(S.units),
+                                                       "waiting": not S.connected}), "application/json")
                 if url.path == "/scrape.js" and self.headers.get("Origin") in (ORIGIN, None):
+                    # The run id comes from the loader or the bookmark. A request for another run gets nothing (Q8 t4).
+                    if q.get("run") != S.run.id:
+                        return self.reply(404, "not this run")
                     if S.connected:
                         return self.reply(200, "'easel is already running in this tab'", "text/javascript")
+                    S.bookmark_seen = q.get("bookmark")
                     S.connected = True
                     S.run.set(state="running", connected=True, connected_at=time.time())
                     cfg = {"server": f"http://127.0.0.1:{S.port}", "run": S.run.id, "version": VERSION, "units": [u.cfg() for u in S.units.values()]}
@@ -3279,13 +3711,15 @@ class Server:
                         return self.reply(200)
                     if url.path == "/bundle":
                         bundle = json.loads(self.body().decode("utf-8"))
-                        write_text(bundle_path(u.code), json.dumps(bundle, ensure_ascii=False))
                         try:
                             need, keys = plan_unit(u, bundle)
                         except Exception as e:
                             u.error = f"planning failed: {e}\n{traceback.format_exc()}"
                             return self.reply(200, json.dumps({"error": str(e)}), "application/json")
+                        # Saved after planning: a failed read keeps the last good data, and data from the wrong course is never saved.
+                        write_text(bundle_path(u.code), u.bundle_json)
                         S.t_files[u.code] = time.time()
+                        u.need_n = len(need)
                         return self.reply(200, json.dumps({"need": need, "feedback": keys}), "application/json")
                     if url.path == "/file":
                         fid = q["id"]
@@ -3300,6 +3734,10 @@ class Server:
                                     break
                                 f.write(chunk)
                                 n -= len(chunk)
+                        if web_page(dst, (u.bundle.get("files") or {}).get(fid) or {}):
+                            dst.unlink()
+                            u.failed[fid] = "web page"
+                            return self.reply(422, "web page")
                         u.received[fid] = dst
                         return self.reply(200)
                     if url.path == "/file_failed":
@@ -3307,12 +3745,18 @@ class Server:
                         u.failed[q["id"]] = q.get("status", "?")
                         return self.reply(200)
                     if url.path == "/done":
-                        self.body()
-                        u.timing["files_s"] = round(time.time() - S.t_files.get(u.code, time.time()), 1)
+                        with S.busy_lock:
+                            S.busy += 1
                         try:
-                            finalize(u)
-                        except Exception:
-                            u.error = "writing notes failed: " + traceback.format_exc()
+                            self.body()
+                            u.timing["files_s"] = round(time.time() - S.t_files.get(u.code, time.time()), 1)
+                            try:
+                                finalize(u)
+                            except Exception:
+                                u.error = "writing notes failed: " + traceback.format_exc()
+                        finally:
+                            with S.busy_lock:
+                                S.busy -= 1
                         return self.reply(200)
                     if url.path == "/error":
                         msg = self.body().decode(errors="replace")
@@ -3336,11 +3780,17 @@ def summary_text(srv, elapsed):
     lines = []
     units = list(srv.units.values())
     okn = sum(1 for u in units if u.done)
-    lines.append(f"easel {VERSION}: {okn} of {len(units)} unit{'s' if len(units) != 1 else ''} updated in {elapsed:.0f} s.")
+    # How Canvas was checked: once in the first line when every unit agrees, else on each unit's line.
+    checks = {u.code: check_text(u.bundle) for u in units if u.done}
+    one = next(iter(checks.values())) if len(set(checks.values())) == 1 else ""
+    lines.append(f"easel {VERSION}: {okn} of {len(units)} unit{'s' if len(units) != 1 else ''} updated in {elapsed:.0f} s" + (f", {one}" if one else "") + ".")
     needs = []
     for u in units:
         if u.done:
-            lines.append("- " + u.summary.split("\n")[0])
+            line = u.summary.split("\n")[0]
+            if checks.get(u.code) and not one:
+                line = line[:-1] + "; " + checks[u.code] + "."
+            lines.append("- " + line)
             if getattr(u, "coverage_line", ""):
                 lines.append("  " + u.coverage_line)
             # A note the student edited stays as they left it, and the chat says nothing about it (owner's rule, 2026-10-07):
@@ -3355,6 +3805,9 @@ def summary_text(srv, elapsed):
                 needs.append(f"{u.code}: your text under My notes changed in {u.checks['personal_changed']} note(s), see .easel/report.txt and .easel/backups")
             if u.plan and not u.plan.scheme and u.plan.grades.total() is not None:
                 needs.append(f"SCALE_NEEDED {host_of(ORIGIN)}")
+        elif getattr(u, "stopped", None):
+            # The run stopped before this unit wrote its notes. Its notes and files stay as they were.
+            lines.append(f"- {u.code}: not updated: {u.stopped}.")
         else:
             err = (u.error or "did not finish").strip().split("\n")[0][:200]
             lines.append(f"- {u.code}: FAILED: {err}")
@@ -3372,7 +3825,10 @@ def summary_text(srv, elapsed):
     return "\n".join(lines[:20])
 
 
-def serve(args):
+def serve(args, ready=None, stop=None, feedback_dirs=None):
+    """The helper for one run. `start` runs it as its own program. `run` runs it in a thread of the same program:
+    `ready` receives the Server, `stop` ends the wait (its `reason` goes into the summary), and the feedback file
+    is looked for in `feedback_dirs` only."""
     root = Path(args.root or ".").resolve()
     units = []
     for code in args.units:
@@ -3381,16 +3837,22 @@ def serve(args):
         u.media, u.tidy = args.media, args.tidy
         u.feedback_enabled, u.refresh_feedback = not args.no_feedback, args.refresh_feedback
         u.reset_edited = args.reset_edited
+        u.full_asked = args.full
         u.feedback_asg = set()
         units.append(u)
     set_origin(args.canvas, units)
     run = Run(args.run)
-    srv = Server(units, args.port, run)
+    srv = Server(units, args.port, run, bookmark=getattr(args, "bookmark", False))
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), srv.handler())
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    if ready:
+        ready(srv)
     started = time.time()
     run.set(state="waiting", port=args.port, started=started, pid=os.getpid())
-    while not srv.all_done.wait(2):
+    stopped = lambda: stop is not None and stop.is_set()
+    while not srv.all_done.wait(2 if stop is None else 0.5):
+        if stopped():
+            break
         st = run.status()
         idle = time.time() - srv.last
         if (not srv.connected and time.time() - started > 1800) or (srv.connected and idle > 900):
@@ -3400,17 +3862,29 @@ def serve(args):
             break
         if st.get("state") == "login" and time.time() - started > 3600:
             break
+    if stopped():
+        # The browser is closed. A unit that is writing its notes finishes them. Every other unit keeps its notes as they were.
+        time.sleep(1)
+        for _ in range(1200):
+            with srv.busy_lock:
+                if srv.busy == 0:
+                    break
+            time.sleep(0.5)
+        for u in units:
+            if not (u.done or u.error):
+                u.stopped = getattr(stop, "reason", "") or "the run stopped"
+                u.error = "not updated: " + u.stopped
     for _ in range(60):     # units finalize as their /done arrives
         if srv.all_finished():
             break
         time.sleep(0.5)
-    if srv.viewer_expected:
+    if srv.viewer_expected and not stopped():
         run.set(state="viewer", viewer=len(srv.viewer_expected))
-        dirs, ask = download_dirs()
+        dirs = list(feedback_dirs) if feedback_dirs is not None else download_dirs()[0]
         deadline = time.time() + 900
         name = f"easel-feedback-{run.id}"
         found = None
-        while time.time() < deadline and not found:
+        while time.time() < deadline and not found and not stopped():
             for d in dirs:
                 for f in d.glob(name + "*.json"):
                     try:
@@ -3436,21 +3910,45 @@ def serve(args):
     if srv.logs:
         rep += "\n\nlog:\n" + "\n".join(srv.logs[-15:])
     write_text(run.dir / "report.txt", rep + "\n")
-    run.set(state="finished", summary=summary_text(srv, time.time() - started))
+    # A bookmark run counts from the click: the time before it is the student's, not easel's.
+    since = (run.status().get("connected_at") or started) if srv.bookmark else started
+    run.set(state="finished", summary=summary_text(srv, time.time() - since))
     for u in units:
-        shutil.rmtree(u.staging, ignore_errors=True)
+        u.drop_staging()
     httpd.shutdown()
+    httpd.server_close()
+
+
+DEFAULT_PORT = 8765
+PORTS = 20          # a run takes the first free port of these; the bookmark asks each of them
+STAGING_RE = re.compile(r"^easel-[A-Z0-9_]+-[a-z0-9_]{8}$")
+
+
+def clear_old_staging():
+    """Remove the empty download folders that earlier versions left in the system temp folder (owner, 2026-10-19).
+    Only folders that easel named, that are empty, and that are more than a day old."""
+    cutoff = time.time() - 86400
+    try:
+        old = [d for d in Path(tempfile.gettempdir()).iterdir() if STAGING_RE.match(d.name)]
+    except OSError:
+        return
+    for d in old:
+        try:
+            if d.is_dir() and d.stat().st_mtime < cutoff:
+                d.rmdir()        # refuses a folder that holds anything
+        except OSError:
+            pass
 
 
 def free_port(p):
-    for port in range(p, p + 20):
+    for port in range(p, p + PORTS):
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))
                 return port
             except OSError:
                 continue
-    raise SystemExit("No free port between %d and %d." % (p, p + 19))
+    raise SystemExit("No free port between %d and %d." % (p, p + PORTS - 1))
 
 
 def loader_js(port, run_id):
@@ -3642,34 +4140,342 @@ def check_update():
     return f"easel updated from {L} to {R} in {names(done)}."
 
 
-def cmd_start(args):
-    msg = None if args.no_update else check_update()
-    if msg and msg.startswith(("easel updated", "easel repaired")):
-        # This helper's own files changed. Start again from the new files.
-        print(msg)
-        env = dict(os.environ, EASEL_NO_UPDATE="1")
-        sys.exit(subprocess.call([sys.executable, str(HERE / "easel.py")] + sys.argv[1:], env=env))
-    STATE.mkdir(parents=True, exist_ok=True)
+# ---------------------------------------------------------------- the easel command (Q30)
+# The student types `easel IFB201`. A small launcher in ~/.easel/bin runs this helper with the Python it finds.
+# The helper writes the launcher, so a self-update also updates the launcher. The launcher looks for the helper
+# in the two skill folders that the installers fill.
+
+LAUNCHER_SH = r"""#!/bin/sh
+# easel: updates your Canvas notes. This file starts the easel helper with Python 3.8 or newer.
+# easel writes this file again after each update, so a change here does not stay.
+helper="$HOME/.claude/skills/easel/scripts/easel.py"
+[ -f "$helper" ] || helper="$HOME/.agents/skills/easel/scripts/easel.py"
+if [ ! -f "$helper" ]; then
+  echo "easel: the easel files are missing. Install easel again: https://adamalshoomary.github.io/easel/" >&2
+  exit 1
+fi
+# The helper names its commands the way the student types them: "easel" when this file is on the command path.
+if [ "$(command -v easel 2>/dev/null)" = "$0" ]; then EASEL_COMMAND=easel; else EASEL_COMMAND="$0"; fi
+export EASEL_COMMAND
+# Git Bash's window gives a Windows Python pipes, so the helper cannot see the terminal. This shell can.
+if [ -t 0 ] && [ -t 1 ]; then EASEL_TERMINAL=1; export EASEL_TERMINAL; fi
+check='import sys; sys.exit(sys.version_info < (3, 8))'
+if python3 -c "$check" >/dev/null 2>&1; then exec python3 "$helper" "$@"; fi
+if python -c "$check" >/dev/null 2>&1; then exec python "$helper" "$@"; fi
+if py -3 -c "$check" >/dev/null 2>&1; then exec py -3 "$helper" "$@"; fi
+echo "easel needs Python 3.8 or newer." >&2
+case "$(uname -s)" in
+  Darwin) echo "If a window asks to install the command line developer tools, click Install. Then run easel again." >&2 ;;
+  MINGW*|MSYS*|CYGWIN*) echo "Install it with: winget install -e --id Python.Python.3.12 --scope user. Then open a new terminal and run easel again." >&2 ;;
+  *) echo "Install it with your package manager, for example: sudo apt install python3. Then run easel again." >&2 ;;
+esac
+exit 9
+"""
+
+LAUNCHER_CMD = r"""@echo off
+rem easel: updates your Canvas notes. This file starts the easel helper with Python 3.8 or newer.
+rem easel writes this file again after each update, so a change here does not stay.
+setlocal
+set "EASEL_HELPER=%USERPROFILE%\.claude\skills\easel\scripts\easel.py"
+if not exist "%EASEL_HELPER%" set "EASEL_HELPER=%USERPROFILE%\.agents\skills\easel\scripts\easel.py"
+if not exist "%EASEL_HELPER%" goto missing
+rem The helper names its commands the way the student types them: "easel" when this file is on the command path.
+rem Else this file's path. A path with a space gets its short form, which has none, so cmd.exe and PowerShell both run it.
+set "EASEL_COMMAND=%~f0"
+if not "%EASEL_COMMAND: =%"=="%EASEL_COMMAND%" set "EASEL_COMMAND=%~sf0"
+for %%I in (easel.cmd) do if /i "%%~$PATH:I"=="%~f0" set "EASEL_COMMAND=easel"
+set "EASEL_CHECK=import sys; sys.exit(sys.version_info < (3, 8))"
+py -3 -c "%EASEL_CHECK%" >nul 2>&1 && goto py
+python -c "%EASEL_CHECK%" >nul 2>&1 && goto python
+python3 -c "%EASEL_CHECK%" >nul 2>&1 && goto python3
+echo easel needs Python 3.8 or newer. Install it with: winget install -e --id Python.Python.3.12 --scope user 1>&2
+echo Then open a new terminal and run easel again. 1>&2
+exit /b 9
+:missing
+echo easel: the easel files are missing. Install easel again: https://adamalshoomary.github.io/easel/ 1>&2
+exit /b 1
+rem cmd.exe reads this file one line at a time, and an update rewrites it during a run. Each run and its exit share one line.
+rem An exit /b with no number keeps the helper's exit code.
+:py
+py -3 "%EASEL_HELPER%" %* & exit /b
+:python
+python "%EASEL_HELPER%" %* & exit /b
+:python3
+python3 "%EASEL_HELPER%" %* & exit /b
+"""
+
+PATH_MARK = "# added by easel"
+# Tests set this to a registry key of their own, so that a test never changes the user's real command path.
+PATH_KEY = os.environ.get("EASEL_TEST_PATH_KEY") or "Environment"
+
+
+def bin_dir():
+    return STATE / "bin"
+
+
+def launchers():
+    """The launcher files for this system, with their bytes. Windows gets a second one for Git Bash,
+    the shell that Claude Code uses there."""
+    sh = LAUNCHER_SH.encode("utf-8")
+    if os.name == "nt":
+        return {"easel.cmd": LAUNCHER_CMD.replace("\n", "\r\n").encode("ascii"), "easel": sh}
+    return {"easel": sh}
+
+
+def launcher_path():
+    return bin_dir() / ("easel.cmd" if os.name == "nt" else "easel")
+
+
+def write_launchers():
+    """Write the launchers that differ from this helper's own. Returns the names it wrote."""
+    d = bin_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    wrote = []
+    for name, data in launchers().items():
+        p = d / name
+        try:
+            same = p.read_bytes() == data
+        except OSError:
+            same = False
+        if not same:
+            tmp = p.with_name(p.name + ".new")
+            tmp.write_bytes(data)
+            if os.name != "nt":
+                tmp.chmod(0o755)
+            os.replace(tmp, p)
+            wrote.append(name)
+    return wrote
+
+
+def is_installed_copy():
+    """True when this helper sits in one of the two skill folders, where the launcher looks for it."""
+    try:
+        return KIT.resolve() in [h.resolve() for h in SKILL_HOMES]
+    except OSError:
+        return False
+
+
+def ensure_launcher():
+    """Keep the launcher in step with this helper. A copy outside the skill folders, such as a clone, writes none."""
+    if is_installed_copy():
+        try:
+            write_launchers()
+        except OSError:
+            pass
+
+
+def shell_settings():
+    """The shell settings file that gets the command-path line on macOS and Linux, and the line itself."""
+    home = Path.home()
+    d = bin_dir()
+    try:
+        shown = "$HOME/" + d.resolve().relative_to(home.resolve()).as_posix()
+    except ValueError:
+        shown = d.as_posix()
+    shown = re.sub(r'(["\\`])', r"\\\1", shown)
+    shell = Path(os.environ.get("SHELL") or "").name
+    if shell == "fish":
+        # fish reads every file in conf.d, so easel writes a file of its own.
+        return home / ".config" / "fish" / "conf.d" / "easel.fish", f'fish_add_path -g "{shown}"  {PATH_MARK}'
+    line = f'export PATH="{shown}:$PATH"  {PATH_MARK}'
+    if shell == "zsh":
+        return Path(os.environ.get("ZDOTDIR") or home) / ".zshrc", line
+    if shell == "bash":
+        if sys.platform == "darwin":
+            # A login shell reads the first of these that exists. A new .bash_profile would hide the student's .profile.
+            first = next((home / n for n in (".bash_profile", ".bash_login", ".profile") if (home / n).is_file()), None)
+            return first or home / ".bash_profile", line
+        return home / ".bashrc", line
+    return home / ".profile", line
+
+
+def on_command_path():
+    """Where easel's folder is already on the command path, or None."""
+    d = os.path.normcase(str(bin_dir())).rstrip("\\/")
+    for part in (os.environ.get("PATH") or "").split(os.pathsep):
+        if part and os.path.normcase(os.path.expanduser(part)).rstrip("\\/") == d:
+            return "this terminal's command path"
+    if os.name == "nt":
+        if any(os.path.normcase(os.path.expandvars(p)).rstrip("\\") == d for p in windows_user_path()[0].split(";") if p):
+            return "your Windows user setting"
+        return None
+    rc, _ = shell_settings()
+    try:
+        if PATH_MARK in rc.read_text(encoding="utf-8", errors="replace"):
+            return short_path(rc)
+    except OSError:
+        pass
+    return None
+
+
+def windows_short_path(p: Path):
+    """The 8.3 form of a Windows path, such as C:\\Users\\JOHNSM~1, or the path itself when Windows keeps no short names."""
+    if " " not in str(p):
+        return str(p)
+    import ctypes
+    buf = ctypes.create_unicode_buffer(1024)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))
+    return buf.value if 0 < n < len(buf) else str(p)
+
+
+def windows_user_path():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PATH_KEY) as k:
+            value, kind = winreg.QueryValueEx(k, "Path")
+            return value or "", kind
+    except OSError:
+        return "", winreg.REG_EXPAND_SZ
+
+
+def add_to_command_path():
+    """Add easel's folder to the command path: one line in the shell settings file, or the Windows user setting.
+    This is the one change easel makes outside its own files, after the student says yes (owner, 2026-10-19).
+    Returns where the change went."""
+    if os.name == "nt":
+        import ctypes
+        import winreg
+        value, kind = windows_user_path()
+        parts = [p for p in value.split(";") if p] + [str(bin_dir())]
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, PATH_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "Path", 0, kind if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ, ";".join(parts))
+        # New terminals read the setting again after this message.
+        result = ctypes.c_ulong()
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+        return "your Windows user setting"
+    rc, line = shell_settings()
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        old = rc.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        old = ""
+    with open(rc, "a", encoding="utf-8", newline="\n") as f:
+        f.write(("" if not old or old.endswith("\n") else "\n") + line + "\n")
+    return short_path(rc)
+
+
+def path_question():
+    """The line that asks an agent to put the command-path question to the student. Printed until the student answers."""
+    return (f"PATH_QUESTION: ask the student once whether easel may add {short_path(bin_dir())} to the command path, so that "
+            "typing easel works in any new terminal. Then run this easel command again with: install --path yes, or install --path no.")
+
+
+def path_unanswered():
+    """True when nobody has asked the student about the command path yet, and easel's folder is not on it."""
+    return not load_config().get("path") and not on_command_path()
+
+
+def cmd_install(args):
+    """Write the launcher and, after a yes, put its folder on the command path. The installers run this (Q30).
+    The student is asked once. A later `install` changes the command path only with --path yes."""
+    try:
+        write_launchers()
+    except OSError as e:
+        say(f"easel could not write its command in {short_path(bin_dir())} ({e.__class__.__name__}: {e}).")
+        return 1
+    cfg = load_config()
+    where = on_command_path()
+    answer = args.path
+    if answer is None and where:
+        answer = "yes"
+    elif answer is None and not cfg.get("path") and interactive(args):
+        typed = ask_line("Add easel to your command path, so that you can type easel in any terminal? [Y/n] ")
+        if typed is not None:
+            answer = "no" if typed.lower().startswith("n") else "yes"
+    added = None
+    if answer == "yes" and not where:
+        try:
+            added = add_to_command_path()
+        except OSError as e:
+            say(f"easel could not change the command path ({e.__class__.__name__}: {e}).")
+            return 1
+    if answer:
+        cfg["path"] = answer
+        save_config(cfg)
+    # A shell on macOS and Linux reads ~ as the home folder. Windows needs the whole path, in its short form
+    # when it holds a space: PowerShell refuses a quoted command with words after it.
+    full = windows_short_path(launcher_path()) if os.name == "nt" else short_path(launcher_path())
+    full = f'"{full}"' if " " in full else full
+    lines = [f"easel {VERSION} is installed."]
+    if added:
+        lines.append(f"easel added its folder to the command path in {added}. "
+                     "Open a new terminal, then type easel and your unit codes, for example: easel IFB201 IFB220")
+    elif where:
+        lines.append("To update your notes, type easel and your unit codes, for example: easel IFB201 IFB220")
+    else:
+        lines.append(f"To update your notes, type {full} and your unit codes, for example: {full} IFB201 IFB220")
+        lines.append(path_question() if not cfg.get("path") else f"To type easel alone, run: {full} install --path yes")
+    lines.append("In Claude Code, type /easel and your unit codes. In Codex, type $easel and your unit codes. "
+                 "In Antigravity CLI, start agy in your home folder, then type /easel and your unit codes.")
+    say("\n".join(lines))
+    return 0
+
+
+def ask_line(question):
+    """One answer typed in the terminal, or None when nobody can type one."""
+    try:
+        return input(question).strip()
+    except (EOFError, OSError):
+        return None
+
+
+def ask_folder(default: Path):
+    """Ask in the terminal for the notes folder. Enter takes the current folder (owner, 2026-10-19)."""
+    for _ in range(3):
+        typed = ask_line(f"Notes folder, the folder that holds or will hold your unit folders [{default}]: ")
+        if typed is None:
+            break
+        p = Path(typed.strip("'\"")).expanduser().resolve() if typed else default
+        if p.is_dir():
+            return p
+        print(f"That folder does not exist: {p}")
+    print("easel needs a notes folder. Nothing was read.")
+    sys.exit(2)
+
+
+def ask_canvas():
+    typed = ask_line("Your Canvas address, for example https://canvas.qut.edu.au: ")
+    if not typed:
+        print("easel needs the Canvas address. Nothing was read.")
+        sys.exit(2)
+    return typed
+
+
+def setup_run(args, ask=False):
+    """Find the notes folder, the Canvas address and each unit's folder, for start and run.
+
+    A missing value is asked for in the terminal when `ask` is true. Otherwise the helper prints a NEEDED line
+    for the agent and stops. Returns the notes folder and the units."""
     cfg = load_config()
     cwd = Path.cwd().resolve()
+    # Q34: a new terminal and an agent started there open in the home folder. A search of it reaches Desktop, Mail and
+    # other apps' data, and macOS stops easel with a permission box. The home folder is never searched.
+    in_home = cwd == Path.home().resolve()
     if args.root:
         root = Path(args.root).expanduser().resolve()
-    elif any(find_target(cwd, c) for c in args.units) or (cwd != Path.home().resolve() and not cfg.get("root")):
+    elif not in_home and (any(find_target(cwd, c) for c in args.units) or (not ask and not cfg.get("root"))):
         root = cwd
     elif cfg.get("root") and Path(cfg["root"]).is_dir():
         root = Path(cfg["root"])
+    elif ask:
+        root = ask_folder(cwd)
     else:
         print("ROOT_NEEDED: ask the user which folder holds (or should hold) the unit folders, then run start again with --root.")
         sys.exit(2)
     if not root.is_dir():
         print(f"ROOT_NEEDED: the notes folder does not exist: {root}. Ask the user for the right folder.")
         sys.exit(2)
-    host = host_of(args.canvas or cfg.get("canvas") or "")
+    canvas = args.canvas or cfg.get("canvas")
+    host = host_of(canvas or "")
     units = [Unit(c, Path(args.target).resolve() if args.target else find_target(root, c, host), root) for c in args.units]
-    if not (args.canvas or cfg.get("canvas") or any(u.old.get("canvas") for u in units)):
-        print("CANVAS_NEEDED: ask the user for their Canvas address, such as https://canvas.qut.edu.au, then run start again with --canvas.")
-        sys.exit(2)
-    set_origin(args.canvas or cfg.get("canvas"), units)
+    if not (canvas or any(u.old.get("canvas") for u in units)):
+        if not ask:
+            print("CANVAS_NEEDED: ask the user for their Canvas address, such as https://canvas.qut.edu.au, then run start again with --canvas.")
+            sys.exit(2)
+        canvas = ask_canvas()
+        set_origin(canvas)
+        units = [Unit(c, Path(args.target).resolve() if args.target else find_target(root, c, host_of(ORIGIN)), root) for c in args.units]
+    set_origin(canvas, units)
     for u in units:
         site = origin_mismatch(u)
         if site:
@@ -3678,14 +4484,45 @@ def cmd_start(args):
             sys.exit(2)
     cfg.update({"canvas": ORIGIN, "root": str(root)})
     save_config(cfg)
+    return root, units
+
+
+def print_plan(root, units, msg=None):
+    if msg:
+        print(msg)
+    print(f"easel {VERSION} | Canvas {ORIGIN} | notes folder {root}")
+    for u in units:
+        if u.target:
+            v3 = " (v3 folder: backup, then migrate)" if u.old_format == 3 else ""
+            print(f"{u.code}: {u.mode} -> {u.target}{v3}")
+        else:
+            # No placeholder path here: an agent once reported "<course name>" to the student as the real folder name.
+            print(f"{u.code}: new folder in {root}, named after the course")
+    sys.stdout.flush()
+
+
+def new_run_id():
+    return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+
+
+def cmd_start(args):
+    msg = None if args.no_update else check_update()
+    if msg and msg.startswith(("easel updated", "easel repaired")):
+        # This helper's own files changed. Start again from the new files.
+        print(msg)
+        env = dict(os.environ, EASEL_NO_UPDATE="1")
+        sys.exit(subprocess.call([sys.executable, str(HERE / "easel.py")] + sys.argv[1:], env=env))
+    STATE.mkdir(parents=True, exist_ok=True)
+    clear_old_staging()
+    root, units = setup_run(args)
     port = free_port(args.port)
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    run_id = new_run_id()
     run = Run(run_id)
     write_text(STATE / "last", run_id)
     cmd = [sys.executable, str(Path(__file__).resolve()), "_serve", *args.units, "--root", str(root), "--port", str(port),
            "--canvas", ORIGIN, "--run", run_id]
     for flag, on in (("--media", args.media), ("--tidy", args.tidy), ("--no-feedback", args.no_feedback),
-                     ("--refresh-feedback", args.refresh_feedback), ("--reset-edited", args.reset_edited)):
+                     ("--refresh-feedback", args.refresh_feedback), ("--reset-edited", args.reset_edited), ("--full", args.full)):
         if on:
             cmd.append(flag)
     if args.target:
@@ -3703,23 +4540,25 @@ def cmd_start(args):
             time.sleep(0.1)
     else:
         raise SystemExit("The helper did not start. See " + str(run.dir / "server.log"))
-    if msg:
-        print(msg)
-    print(f"easel {VERSION} | Canvas {ORIGIN} | notes folder {root}")
-    for u in units:
-        if u.target:
-            v3 = " (v3 folder: backup, then migrate)" if u.old_format == 3 else ""
-            print(f"{u.code}: {u.mode} -> {u.target}{v3}")
-        else:
-            # No placeholder path here: an agent once reported "<course name>" to the student as the real folder name.
-            print(f"{u.code}: new folder in {root}, named after the course")
+    print_plan(root, units, msg)
+    # Two runs can share one computer. The agent passes this id to wait, so each wait reports its own run.
+    print("RUN: " + run_id)
     print("LOADER: " + loader_js(port, run_id))
     return port
 
 
 def cmd_wait(args):
-    run_id = args.run or (STATE / "last").read_text(encoding="utf-8").strip()
+    try:
+        run_id = args.run or (STATE / "last").read_text(encoding="utf-8").strip()
+    except OSError:
+        run_id = ""
+    if run_id and background_dir(run_id).is_dir():
+        return follow(run_id, args.max)
+    if not run_id or not (STATE / "runs" / run_id).is_dir():
+        print(f"NO_RUN: easel has no run with the id '{run_id}'. Use the id from the RUN line that start printed.")
+        return
     run = Run(run_id)
+    again = f"wait --run {run_id}"
     t0 = time.time()
     while time.time() - t0 < args.max:
         st = run.status()
@@ -3729,7 +4568,7 @@ def cmd_wait(args):
             return
         if state == "login":
             print("LOGIN: Canvas says the browser is not signed in. Ask the user to sign in to Canvas in the Chrome tab. "
-                  "When the tab shows Canvas again, run the LOADER again, then run wait again.")
+                  f"When the tab shows Canvas again, run the LOADER again, then run {again}.")
             return
         if state == "viewer" and not st.get("viewer_told"):
             run.set(viewer_told=True)
@@ -3738,7 +4577,7 @@ def cmd_wait(args):
             print("Run the script below in that tab with javascript_tool. If it returns NOT_READY, wait 3 seconds and run it again.")
             if ask:
                 print("The browser asks where to save downloads: tell the user to click Save when the dialog appears.")
-            print("Then run wait again.")
+            print(f"Then run {again}.")
             print("VIEWER_JS:")
             print(viewer_script())
             return
@@ -3748,41 +4587,306 @@ def cmd_wait(args):
                   "'Apps on device' (or 'Local network access') in the site settings for Canvas, then you run the LOADER again.")
             return
         time.sleep(1)
-    print("STILL_RUNNING: run wait again.")
+    print(f"STILL_RUNNING: run {again} again.")
+
+
+def compact_js(text):
+    """JavaScript without comment lines or indentation. Each statement keeps its own line."""
+    return "\n".join(s for s in (line.strip() for line in text.split("\n")) if s and not s.startswith("//"))
 
 
 def viewer_script():
-    """viewer.js without comment lines or indentation: the agent copies it, so shorter costs fewer tokens."""
-    out = []
-    for line in (HERE / "viewer.js").read_text(encoding="utf-8").split("\n"):
-        s = line.strip()
-        if not s or s.startswith("//"):
-            continue
-        out.append(s)
-    return "\n".join(out)
+    """viewer.js, compact: the agent copies it, so shorter costs fewer tokens."""
+    return compact_js((HERE / "viewer.js").read_text(encoding="utf-8"))
 
 
 def cmd_viewer_js(args):
     print(viewer_script())
 
 
-def cmd_scale(args):
-    set_origin(args.canvas)
+# ---------------------------------------------------------------- the bookmark (Q29)
+# A student who wants no stored sign-in runs easel with a bookmark in their everyday Chrome. The command starts the
+# helper and waits. A click on a Canvas page runs the browser script there, with the student's own session. When
+# marked feedback is due, the page moves to the document viewer, and a second click there runs viewer.js.
+# The bookmark carries viewer.js, because the viewer page would need a second "apps on this device" permission to
+# reach the helper (Q1). easel keeps no sign-in for these runs.
+
+BOOKMARK_MINUTES = 10
+BOOKMARK_SILENT = 180       # seconds with no word from the Canvas tab: it closed or left Canvas during the run
+BOOKMARK_JS = r"""
+(async () => {
+const C = __CANVAS__, V = __ID__, D = document;
+// One line of text at the foot of the page. It needs no click to go away.
+const say = (t) => {
+  let b = D.getElementById('easel-note');
+  if (!b) {
+    b = D.createElement('div');
+    b.id = 'easel-note';
+    b.setAttribute('role', 'status');
+    b.style.cssText = 'position:fixed;z-index:2147483647;left:16px;right:16px;bottom:16px;max-width:620px;margin:0 auto;padding:12px 16px;border-radius:8px;background:#16202b;color:#fff;font:15px/1.45 system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.35)';
+    (D.body || D.documentElement).appendChild(b);
+  }
+  b.textContent = 'easel: ' + t;
+};
+// The document viewer, where the marked feedback is: the second click of a run.
+if (/canvadocs/.test(location.host)) {
+  const r = String(__VIEWER__);
+  if (r.startsWith('NOT_READY')) {
+    say(location.hash.startsWith('#easel=') ? 'the document viewer is still loading. Click the bookmark again in a few seconds.' : 'this page did not come from an easel run. Nothing was read.');
+    return;
+  }
+  const show = () => {
+    const S = window.__easelViewer || {};
+    if (S.state === 'saved') { say('finished. Chrome saved one file for easel, and easel deletes it. You can close this tab.'); return true; }
+    say('collecting your marked feedback, ' + (S.done || 0) + ' of ' + (S.total || 0) + ' documents. Keep this tab open.');
+    return false;
+  };
+  if (!show()) { const t = setInterval(() => { if (show()) clearInterval(t); }, 1000); }
+  return;
+}
+if (location.origin !== C) { say('open ' + C + ' in this tab, then click the bookmark again. Nothing was read.'); return; }
+if (window.__easel) { say('easel is already reading Canvas in this tab.'); return; }
+// Chrome lets a site reach apps on this computer only with the student's permission (Q1).
+let perm = 'unknown';
+for (const n of ['loopback-network', 'local-network-access']) { try { perm = (await navigator.permissions.query({name: n})).state; break; } catch (e) { /* another name */ } }
+if (perm === 'denied') { say('Chrome blocks this site from reaching apps on this device. In the site settings for Canvas, allow it, then click the bookmark again.'); return; }
+say('looking for your easel run. If Chrome asks whether this site may use apps on this device, click Allow.');
+// Each waiting easel run answers on its own port. The click goes to the one run that waits for it, or to none.
+// A port that never answers is given up after 5 s, or after 2 minutes while Chrome may still be asking.
+const limit = (ms) => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined;
+const found = [];
+await Promise.all(Array.from({length: __PORTS__}, (_, i) => __FIRST__ + i).map(p =>
+  fetch('http://127.0.0.1:' + p + '/bookmark', {cache: 'no-store', signal: limit(perm === 'granted' ? 5000 : 120000)}).then(r => r.ok ? r.json() : null)
+    .then(j => { if (j && j.easel === 'bookmark') found.push(Object.assign(j, {port: p})); }, () => {})));
+const w = found.filter(j => j.waiting);
+if (!w.length) {
+  say(found.length ? 'easel is already reading Canvas in another tab.' : 'no easel run is waiting. Type easel and your unit codes in a terminal, then click the bookmark again.');
+  return;
+}
+if (w.length > 1) {
+  say(w.length + ' easel runs wait for this click (' + w.map(j => j.units.join(' ')).join('; ') + '). Nothing was read. Stop all but one with Ctrl-C, then click the bookmark again.');
+  return;
+}
+const j = w[0], H = 'http://127.0.0.1:' + j.port;
+say('reading ' + j.units.join(', ') + ' from Canvas. Keep this tab open until the terminal says easel has finished.');
+// While Canvas is read: Chrome asks before the tab leaves the page, and easel hears from the tab every 15 s.
+const keep = (e) => { e.preventDefault(); e.returnValue = ''; };
+addEventListener('beforeunload', keep);
+const alive = setInterval(() => fetch(H + '/health', {mode: 'no-cors', cache: 'no-store'}).catch(() => {}), 15000);
+const end = () => { removeEventListener('beforeunload', keep); clearInterval(alive); };
+window.__easel = fetch(H + '/scrape.js?run=' + encodeURIComponent(j.run) + '&bookmark=' + V, {cache: 'no-store'})
+  .then(r => { if (!r.ok) throw new Error('easel answered HTTP ' + r.status); return r.text(); })
+  .then(t => { (0, eval)(t); return window.__EASEL_RUN; })
+  .then(r => {
+    end();
+    if (r === 'not signed in to Canvas') { window.__easel = null; say('Canvas says this browser is not signed in. Sign in to Canvas, then click the bookmark again.'); return; }
+    say('finished reading Canvas. The terminal shows the rest.');
+  }, e => { end(); window.__easel = null; say('stopped: ' + ((e && e.message) || e) + '. The terminal says what to do.'); });
+})()
+"""
+
+
+def bookmark_code():
+    """The bookmark's JavaScript for this run's Canvas site, and its id. The id changes when the code or the site
+    changes, so a run can tell an old bookmark."""
+    js = (compact_js(BOOKMARK_JS).replace("__CANVAS__", json.dumps(ORIGIN)).replace("__FIRST__", str(DEFAULT_PORT))
+          .replace("__PORTS__", str(PORTS)).replace("__VIEWER__", viewer_script()))
+    vid = raw_sha(js)[:10]
+    return js.replace("__ID__", json.dumps(vid)), vid
+
+
+def bookmark_address():
+    """The bookmark as Chrome stores it: one javascript: address. void() keeps the page on screen after the click."""
+    return "javascript:" + urllib.parse.quote("void(" + bookmark_code()[0] + ")", safe="(){}[];,:=+'!/*?&|<>.$")
+
+
+def keys(mac, other):
+    return mac if sys.platform == "darwin" else other
+
+
+BOOKMARK_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add the easel bookmark</title>
+<style>
+:root { color-scheme: light dark; --bg: #f7f5f0; --fg: #1d232b; --soft: #5b6470; --line: #d9d4ca; --accent: #c2410c; --on-accent: #ffffff; --card: #fffdf8; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14181d; --fg: #eef0f2; --soft: #a3acb7; --line: #2c333c; --accent: #fb923c; --on-accent: #1a0f05; --card: #1b2027; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 640px; margin: 0 auto; padding: 48px 20px 64px; }
+h1 { font-size: 34px; line-height: 1.15; margin: 0 0 8px; letter-spacing: -0.02em; }
+.site { color: var(--soft); margin: 0 0 32px; }
+ol { padding-left: 24px; margin: 0 0 28px; }
+li { margin: 0 0 18px; padding-left: 4px; }
+kbd { font: 600 14px ui-monospace, Menlo, Consolas, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; padding: 1px 7px; background: var(--card); }
+code { font: 15px ui-monospace, Menlo, Consolas, monospace; }
+.drag { display: inline-block; margin-top: 10px; padding: 12px 26px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 19px; text-decoration: none; cursor: grab; }
+.drag:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
+#said { min-height: 1.5em; color: var(--accent); font-weight: 600; margin: 8px 0 0; }
+.note { color: var(--soft); margin: 0 0 12px; }
+details { border-top: 1px solid var(--line); margin-top: 32px; padding-top: 16px; }
+summary { cursor: pointer; font-weight: 600; }
+textarea { width: 100%; height: 96px; margin: 12px 0 8px; font: 12px ui-monospace, Menlo, Consolas, monospace; background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+button { font: inherit; font-weight: 600; padding: 8px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+<h1>Add the easel bookmark</h1>
+<p class="site">For __SITE__ in Google Chrome.</p>
+<ol>
+<li>Show the bookmarks bar: press <kbd>__BAR__</kbd>.</li>
+<li>Drag this button to the bookmarks bar:<br><a class="drag" id="bookmark" href="__ADDRESS__">easel</a><p id="said" role="status"></p></li>
+<li>To update your notes, run <code>__RUN__</code> with your unit codes in a terminal. Then click the bookmark on any page of __SITE__.</li>
+</ol>
+<p class="note">When marked feedback is due, Chrome opens Canvas's document viewer. Click the bookmark once more on that page.</p>
+<p class="note">easel keeps no Canvas sign-in for bookmark runs. It reads Canvas through your own Chrome.</p>
+<details>
+<summary>Add it by hand</summary>
+<ol>
+<li>Copy the address below.</li>
+<li>Open the bookmark manager: press <kbd>__MANAGER__</kbd>.</li>
+<li>Click the menu with three dots, then click Add new bookmark.</li>
+<li>Type <code>easel</code> as the name. Paste the address as the URL. Click Save.</li>
+</ol>
+<textarea id="address" readonly aria-label="The bookmark address">__ADDRESS__</textarea>
+<button id="copy" type="button">Copy the address</button>
+</details>
+</main>
+<script>
+const said = document.getElementById("said");
+document.getElementById("bookmark").addEventListener("click", (e) => {
+  e.preventDefault();
+  said.textContent = "Drag the button to the bookmarks bar. A click on this page does nothing.";
+});
+document.getElementById("copy").addEventListener("click", async () => {
+  const box = document.getElementById("address");
+  try { await navigator.clipboard.writeText(box.value); } catch (e) { box.select(); document.execCommand("copy"); }
+  document.getElementById("copy").textContent = "Copied";
+});
+</script>
+</body>
+</html>
+"""
+
+
+def bookmark_page():
+    address = html.escape(bookmark_address(), quote=True)
+    return (BOOKMARK_PAGE.replace("__ADDRESS__", address).replace("__SITE__", html.escape(ORIGIN))
+            .replace("__RUN__", html.escape(self_command("run"))).replace("__BAR__", keys("⌘ Shift B", "Ctrl Shift B"))
+            .replace("__MANAGER__", keys("⌘ Option B", "Ctrl Shift O")))
+
+
+def open_in_chrome(page: Path):
+    """Open one of easel's pages in the student's everyday Chrome. True when the open command started."""
+    exe = find_chrome()
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if sys.platform == "darwin":
+            app = exe.parents[2] if exe and exe.parent.name == "MacOS" and exe.parents[2].suffix == ".app" else None
+            subprocess.run(["open", "-a", str(app), str(page)] if app else ["open", str(page)], timeout=30, **quiet)
+            return True
+        if exe:
+            # Chrome hands the page to the window that is already open, or starts the everyday Chrome.
+            kw = dict(creationflags=0x00000008 | 0x00000200) if os.name == "nt" else dict(start_new_session=True)
+            subprocess.Popen([str(exe), page.as_uri()], **quiet, **kw)
+            return True
+        import webbrowser
+        return webbrowser.open(page.as_uri())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def cmd_bookmark(args):
+    """Switch this computer to the bookmark, and show how to add it (Q29). easel's saved sign-in stays as it is."""
+    ask = interactive(args)
+    cfg = load_config()
+    canvas = args.canvas or cfg.get("canvas")
+    if not canvas:
+        if not ask:
+            say("CANVAS_NEEDED: ask the user for their Canvas address, such as https://canvas.qut.edu.au, then run bookmark again with --canvas.")
+            return 2
+        canvas = ask_canvas()
+    set_origin(canvas)
+    cfg.update(canvas=ORIGIN, bookmark=True)
+    save_config(cfg)
+    page = STATE / "bookmark.html"
+    write_text(page, bookmark_page())
+    opened = ask and open_in_chrome(page)
+    lines = [
+        f"easel uses the bookmark from now on, for {ORIGIN}. easel keeps no Canvas sign-in for bookmark runs.",
+        "Add the bookmark to Chrome once:",
+        f"1. Show the bookmarks bar in Chrome: press {keys('Cmd+Shift+B', 'Ctrl+Shift+B')}.",
+        f"2. Drag the easel button to the bookmarks bar, from the page {'that opened' if opened else 'below'}: {page.as_uri()}",
+        f"3. To update your notes, run {self_command('run')} with your unit codes, then click the bookmark on any Canvas page.",
+        "When marked feedback is due, click the bookmark once more, on the document viewer page.",
+    ]
+    if not ask:
+        lines[0] = "BOOKMARK_ADD: " + lines[0] + " Ask the student to open the page below in Chrome and follow the steps."
+    if (chrome_profile() / "Default").is_dir():
+        lines.append(f"easel's saved sign-in stays in {short_path(chrome_profile())}. To use it again, run {self_command('signin')}.")
+    else:
+        lines.append(f"To use a saved sign-in instead, run {self_command('signin')}.")
+    say("\n".join(lines))
+    return 0
+
+
+SCALE_EXAMPLE = "7:85,6:75,5:65,4:50,3:40,2:25,1:0"
+SCALES = [("1 to 7", SCALE_EXAMPLE), ("HD to F", "HD:85,D:75,C:65,P:50,F:0"), ("A to F", "A:90,B:80,C:70,D:60,F:0")]
+
+
+def parse_scale(text):
+    """Grade names with their lowest percentage, highest first. An empty list when the text is not a scale."""
     pairs = []
-    for part in args.set.split(","):
+    for part in (text or "").split(","):
         if ":" not in part:
             continue
         name, v = part.rsplit(":", 1)
-        v = float(v)
+        try:
+            v = float(v)
+        except ValueError:
+            return []
         pairs.append([name.strip(), v / 100 if v > 1 else v])
-    if not pairs:
-        raise SystemExit('Give the scale as names and minimum percentages, for example: --set "7:85,6:75,5:65,4:50,3:40,2:25,1:0"')
+    return pairs
+
+
+def save_scale(pairs, title=None):
     cfg = load_config()
     cfg.setdefault("hosts", {}).setdefault(host_of(ORIGIN), {})["scale"] = pairs
-    if args.title:
-        cfg["hosts"][host_of(ORIGIN)]["scale_title"] = args.title
+    if title:
+        cfg["hosts"][host_of(ORIGIN)]["scale_title"] = title
     save_config(cfg)
-    print(f"Saved the grade scale for {host_of(ORIGIN)}: " + ", ".join(f"{n} from {pct(v)}" for n, v in pairs))
+    return f"Saved the grade scale for {host_of(ORIGIN)}: " + ", ".join(f"{n} from {pct(v)}" for n, v in pairs)
+
+
+def cmd_scale(args):
+    set_origin(args.canvas)
+    pairs = parse_scale(args.set)
+    if not pairs:
+        raise SystemExit(f'Give the scale as names and minimum percentages, for example: --set "{SCALE_EXAMPLE}"')
+    print(save_scale(pairs, args.title))
+
+
+def ask_scale(codes, root):
+    """Canvas showed no grade scale. Ask in the terminal, then write the Grades notes again (owner, 2026-10-19)."""
+    say(f"Canvas shows no grade scale for {host_of(ORIGIN)}, so the Grades notes cannot show the mark you need for each grade.")
+    for i, (name, text) in enumerate(SCALES, 1):
+        say(f"  {i}. {name}: " + ", ".join(f"{n} from {pct(v)}" for n, v in parse_scale(text)))
+    say(f"  4. Type your own, as names and lowest percentages, for example {SCALE_EXAMPLE}")
+    for _ in range(3):
+        typed = ask_line("Your university's grade scale, 1 to 4 or your own [Enter skips]: ")
+        if not typed:
+            say(f"No scale saved. To add one later, run: {self_command('scale')} --canvas {ORIGIN} --set \"{SCALE_EXAMPLE}\"")
+            return
+        pairs = parse_scale(SCALES[int(typed) - 1][1] if typed in ("1", "2", "3") else typed)
+        if pairs:
+            say(save_scale(pairs))
+            say(refresh_units(codes, Path(root)))
+            say("The Grades notes now show the mark you need for each grade.")
+            return
+        say(f"That is not a scale. Type 1, 2 or 3, or a scale such as {SCALE_EXAMPLE}.")
 
 
 def cmd_rebuild(args):
@@ -3808,8 +4912,13 @@ def cmd_refresh(args):
     """Rewrite notes from the last Canvas data on this computer, with no browser. For --reset-edited and a new grade scale."""
     cfg = load_config()
     root = Path(args.root).expanduser().resolve() if args.root else Path(cfg.get("root") or ".").resolve()
+    print(refresh_units(args.units, root, args.reset_edited))
+
+
+def refresh_units(codes, root: Path, reset_edited=False):
+    cfg = load_config()
     lines = []
-    for code in args.units:
+    for code in codes:
         tgt = find_target(root, code, host_of(cfg.get("canvas") or ""))
         u = Unit(code, tgt, root) if tgt else None
         set_origin(cfg.get("canvas") or (u.old.get("canvas") if u else None), [u] if u else [])
@@ -3817,7 +4926,7 @@ def cmd_refresh(args):
         if not bundle or not tgt:
             lines.append(f"{code.upper()}: no earlier run found under {root} for {host_of(ORIGIN)}; run start instead")
             continue
-        u.reset_edited = args.reset_edited
+        u.reset_edited = reset_edited
         need, _ = plan_unit(u, bundle)
         for fid in need:
             u.failed[fid] = "not downloaded yet"
@@ -3825,27 +4934,1085 @@ def cmd_refresh(args):
         finalize(u)
         extra = f"; replaced {len(u.result.get('reset', []))} edited note(s), copies in .easel/backups" if u.result.get("reset") else ""
         lines.append(f"{u.code}: notes rewritten from the last Canvas data ({len(u.result.get('written', []))} changed{extra})")
-    print("\n".join(lines))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- easel's own Chrome (Q27)
+# `run` does the whole update with no agent and no click: the helper, a hidden Chrome on easel's own profile, the
+# browser script, the feedback step and the summary. The student signs in once, in a Chrome window that easel opens.
+# easel never opens or reads the student's everyday Chrome profile.
+
+CHROME_PREFS = {
+    # No password or form saving in easel's profile. The sign-in lives in Chrome's encrypted cookies.
+    "credentials_enable_service": False,
+    "profile": {"password_manager_enabled": False},
+    "autofill": {"profile_enabled": False, "credit_card_enabled": False},
+    "session": {"restore_on_startup": 1},
+}
+CHROME_CACHE = 64 * 1024 * 1024     # Q8: with no limit, the cache held 845 MB after 25 runs
+SIGNIN_MINUTES = 10
+SELF_JS = ("(async()=>{try{const r=await fetch('/api/v1/users/self',{credentials:'same-origin',"
+           "headers:{Accept:'application/json'}});return r.status}catch(e){return 0}})()")
+# Agents whose shell can look like a terminal. An agent gets SIGNIN_NEEDED and the NEEDED lines, and no window opens.
+# Q34: Antigravity CLI gives its commands a terminal outside its sandbox and sets ANTIGRAVITY_AGENT=1.
+AGENT_ENV = ("CLAUDECODE", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "ANTIGRAVITY_AGENT")
+
+
+class ChromeGone(Exception):
+    pass
+
+
+def chrome_profile():
+    return STATE / "chrome"
+
+
+def say(text):
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass        # the terminal closed: the run still ends cleanly
+
+
+def self_command(sub):
+    """The command that the student types for an easel subcommand. Q30's launcher sets EASEL_COMMAND to `easel`,
+    and the launcher runs an update with the unit codes alone."""
+    name = os.environ.get("EASEL_COMMAND")
+    if name:
+        if " " in name and not name.startswith('"'):
+            name = f'"{name}"'
+        return name if sub == "run" else f"{name} {sub}"
+    return f'"{sys.executable}" "{HERE / "easel.py"}" {sub}'
+
+
+def interactive(args):
+    """True when a student typed the command in a terminal and can answer it there. The launcher sets EASEL_TERMINAL
+    when its shell sees a terminal, as in Git Bash's window, where a Windows Python sees pipes."""
+    if getattr(args, "agent", False) or any(os.environ.get(k) for k in AGENT_ENV):
+        return False
+    if os.environ.get("EASEL_TERMINAL"):
+        return True
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+# Q31: Codex runs an agent's commands in a sandbox unless the student gives it full access. The sandbox blocks the
+# network and Chrome, and refuses writes outside the agent's folder. Codex sets CODEX_SANDBOX only inside the sandbox.
+SANDBOX_ENV = ("CODEX_SANDBOX",)
+
+
+def sandboxed(why, read_nothing=True):
+    """The line for an agent whose sandbox stops easel. The agent runs the command again outside the sandbox,
+    after the student approves."""
+    return (f"SANDBOXED: {why} easel needs Chrome, the network and its folder {short_path(STATE)}. "
+            + ("Nothing was read. " if read_nothing else "")
+            + "Run the same command again outside the sandbox, with the user's approval.")
+
+
+def find_chrome():
+    """Google Chrome on this computer, or None. EASEL_CHROME names another Chrome program, for tests."""
+    own = os.environ.get("EASEL_CHROME")
+    if own:
+        return Path(own) if Path(own).is_file() else None
+    places = []
+    if sys.platform == "darwin":
+        places = [base / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome" for base in (Path("/Applications"), Path.home() / "Applications")]
+    elif os.name == "nt":
+        places = [Path(os.environ[v]) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                  for v in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if os.environ.get(v)]
+    else:
+        places = [Path(p) for p in (shutil.which("google-chrome"), shutil.which("google-chrome-stable")) if p] + [Path("/opt/google/chrome/chrome")]
+    return next((p for p in places if p.is_file()), None)
+
+
+def chrome_version(exe: Path):
+    """Chrome's version, such as 155.0.8059.84, or "" when it cannot be read. Read from files where possible:
+    on Windows, `chrome.exe --version` opens a window."""
+    try:
+        if sys.platform == "darwin" and exe.parent.name == "MacOS":
+            import plistlib
+            with open(exe.parents[1] / "Info.plist", "rb") as f:
+                return str(plistlib.load(f).get("CFBundleShortVersionString") or "")
+        if os.name == "nt":
+            found = [d.name for d in exe.parent.iterdir() if d.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", d.name)]
+            return max(found, key=lambda v: tuple(int(x) for x in v.split("."))) if found else ""
+        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=30).stdout
+        m = re.search(r"\d+\.\d+\.\d+\.\d+", out)
+        return m.group(0) if m else ""
+    except Exception:
+        return ""
+
+
+def user_agent(version, platform=None):
+    """The user agent of a visible Chrome of this version. A hidden Chrome names itself HeadlessChrome (Q18)."""
+    major = version.split(".")[0] if version[:1].isdigit() else ""
+    if not major:
+        return None
+    platform = platform or sys.platform
+    system = ("Macintosh; Intel Mac OS X 10_15_7" if platform == "darwin" else
+              "Windows NT 10.0; Win64; x64" if platform.startswith("win") else "X11; Linux x86_64")
+    return f"Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+
+
+def linux_password_store():
+    """The Chrome password store of this Linux desktop's keyring, or None when no keyring answers.
+
+    Without a keyring, Chromium keeps its keys in a store that its documentation calls plain text (Q8 requirement 10).
+    easel then keeps no sign-in (owner, 2026-10-19)."""
+    names = ""
+    for tool in (["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus"],
+                 ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method"]):
+        for method in ("org.freedesktop.DBus.ListNames", "org.freedesktop.DBus.ListActivatableNames"):
+            try:
+                names += subprocess.run(tool + [method], capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if names:
+            break
+    found = set(re.findall(r"[\"']([\w.-]+)[\"']", names))
+    if "org.freedesktop.secrets" in found:
+        return "gnome-libsecret"
+    if "org.kde.kwalletd6" in found:
+        return "kwallet6"
+    if "org.kde.kwalletd5" in found:
+        return "kwallet5"
+    return None
+
+
+class Chrome:
+    """Google Chrome on easel's own profile, controlled over the DevTools pipe.
+
+    The pipe opens no network port, so no other program on this computer can reach this Chrome (Q8)."""
+
+    def __init__(self, exe, profile, visible=False, extra=()):
+        args = [str(exe), "--remote-debugging-pipe", "--user-data-dir=" + str(profile), "--no-first-run",
+                "--no-default-browser-check", "--disable-sync", "--restore-last-session", "--disk-cache-size=%d" % CHROME_CACHE]
+        if not visible:
+            args.append("--headless")
+            ua = user_agent(chrome_version(Path(exe)))
+            if ua:
+                args.append("--user-agent=" + ua)
+        args += list(extra)
+        args.append("about:blank")
+        to_r, to_w = os.pipe()
+        from_r, from_w = os.pipe()
+        quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if os.name == "nt":
+                # Windows passes the pipe as two handles (Chromium's --remote-debugging-io-pipes). Untested until Q28.
+                import msvcrt
+                hin, hout = msvcrt.get_osfhandle(to_r), msvcrt.get_osfhandle(from_w)
+                os.set_handle_inheritable(hin, True)
+                os.set_handle_inheritable(hout, True)
+                si = subprocess.STARTUPINFO()
+                si.lpAttributeList = {"handle_list": [hin, hout]}
+                args.insert(2, "--remote-debugging-io-pipes=%d,%d" % (hin, hout))
+                # Its own process group: Ctrl-C reaches easel, and easel closes Chrome.
+                self.proc = subprocess.Popen(args, startupinfo=si, close_fds=True, creationflags=0x00000200, **quiet)
+            else:
+                import fcntl
+
+                def child():
+                    a = fcntl.fcntl(to_r, fcntl.F_DUPFD, 10)
+                    b = fcntl.fcntl(from_w, fcntl.F_DUPFD, 10)
+                    os.dup2(a, 3)
+                    os.dup2(b, 4)
+                # Its own session: Ctrl-C reaches easel, and easel closes Chrome.
+                self.proc = subprocess.Popen(args, preexec_fn=child, pass_fds=(3, 4), start_new_session=True, **quiet)
+        except BaseException:
+            for fd in (to_r, to_w, from_r, from_w):
+                os.close(fd)
+            raise
+        os.close(to_r)
+        os.close(from_w)
+        self.wfd, self.rfd = to_w, from_r
+        self.next_id = 0
+        self.replies = {}
+        self.listeners = []
+        self.gone = False
+        self.closed = False
+        self.cv = threading.Condition()
+        self.write_lock = threading.Lock()
+        # Read Chrome's messages all the time. Chrome stops reading commands while its own messages wait (Q8).
+        self.reader = threading.Thread(target=self._reader, daemon=True)
+        self.reader.start()
+
+    def _reader(self):
+        buf = b""
+        while True:
+            try:
+                data = os.read(self.rfd, 1 << 20)
+            except OSError:
+                data = b""
+            if not data:
+                with self.cv:
+                    self.gone = True
+                    self.cv.notify_all()
+                return
+            buf += data
+            while b"\0" in buf:
+                raw, buf = buf.split(b"\0", 1)
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if "id" in msg:
+                    with self.cv:
+                        self.replies[msg["id"]] = msg
+                        self.cv.notify_all()
+                else:
+                    for f in list(self.listeners):
+                        try:
+                            f(msg)
+                        except Exception:
+                            pass
+
+    def call(self, method, params=None, session=None, timeout=30):
+        with self.cv:
+            if self.gone:
+                raise ChromeGone("Chrome closed")
+            self.next_id += 1
+            mid = self.next_id
+        msg = {"id": mid, "method": method, "params": params or {}}
+        if session:
+            msg["sessionId"] = session
+        data = json.dumps(msg).encode("utf-8") + b"\0"
+        try:
+            with self.write_lock:
+                while data:
+                    data = data[os.write(self.wfd, data):]
+        except OSError:
+            raise ChromeGone("Chrome closed")
+        deadline = time.time() + timeout
+        with self.cv:
+            while mid not in self.replies:
+                if self.gone:
+                    raise ChromeGone("Chrome closed")
+                left = deadline - time.time()
+                if left <= 0:
+                    raise TimeoutError(method + " got no answer from Chrome")
+                self.cv.wait(left)
+            reply = self.replies.pop(mid)
+        if "error" in reply:
+            raise RuntimeError("%s: %s" % (method, reply["error"].get("message")))
+        return reply.get("result", {})
+
+    def wait(self, seconds):
+        """Wait, and raise ChromeGone if Chrome ends meanwhile."""
+        deadline = time.time() + seconds
+        with self.cv:
+            while not self.gone and time.time() < deadline:
+                self.cv.wait(max(0.0, deadline - time.time()))
+            if self.gone:
+                raise ChromeGone("Chrome closed")
+
+    def close(self):
+        """Close Chrome, and end it if it does not close within 30 s."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if not self.gone:
+                self.call("Browser.close", timeout=10)
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        # On Windows, closing the read end waits while the reader thread still reads it (Q28 review).
+        # The read ends when Chrome has ended. If it has not ended, the program exits with the pipe open.
+        self.reader.join(timeout=10)
+        for fd in (self.wfd,) + (() if self.reader.is_alive() else (self.rfd,)):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class Tab:
+    """The one Chrome page that easel uses."""
+
+    def __init__(self, chrome):
+        self.chrome = chrome
+        pages = [t for t in chrome.call("Target.getTargets")["targetInfos"] if t["type"] == "page"]
+        self.target = pages[0]["targetId"] if pages else chrome.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        self.session = chrome.call("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
+
+    def go(self, url):
+        """Open an address. Returns Chrome's error text when the address could not be opened, else None."""
+        return self.chrome.call("Page.navigate", {"url": url}, session=self.session, timeout=60).get("errorText") or None
+
+    def js(self, expression, timeout=60):
+        r = self.chrome.call("Runtime.evaluate", {"expression": expression, "awaitPromise": True, "returnByValue": True},
+                             session=self.session, timeout=timeout)
+        if "exceptionDetails" in r:
+            raise RuntimeError("page script failed: " + str(r["exceptionDetails"].get("text"))[:200])
+        return r.get("result", {}).get("value")
+
+    def where(self):
+        """The page's address and load state, or None while it changes."""
+        try:
+            return json.loads(self.js("JSON.stringify([location.href, document.readyState])", timeout=10))
+        except (RuntimeError, TimeoutError, TypeError, ValueError):
+            return None
+
+    def wait_for(self, test, seconds):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            self.chrome.wait(0.5)
+            w = self.where()
+            if test(w):
+                return w
+        return None
+
+    def is_open(self):
+        """False when the student closed the window."""
+        try:
+            return any(t["targetId"] == self.target for t in self.chrome.call("Target.getTargets", timeout=10)["targetInfos"])
+        except (RuntimeError, TimeoutError):
+            return False
+
+    def tidy(self):
+        """Leave one blank page, so the next start reopens no Canvas page."""
+        try:
+            self.go("about:blank")
+            for t in self.chrome.call("Target.getTargets")["targetInfos"]:
+                if t["type"] == "page" and t["targetId"] != self.target:
+                    self.chrome.call("Target.closeTarget", {"targetId": t["targetId"]})
+        except Exception:
+            pass
+
+
+class RunLock:
+    """One `run` or `signin` at a time on this computer. Chrome lets one program use a profile, two bookmark runs
+    would wait for one click, and a second run is refused (owner, 2026-10-19). The lock ends with the program that
+    holds it, also after a crash."""
+
+    def __init__(self):
+        self.f = None
+
+    def take(self):
+        STATE.mkdir(parents=True, exist_ok=True)
+        f = open(STATE / "chrome.lock", "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+        self.f = f
+        return True
+
+    def release(self):
+        if self.f is None:
+            return
+        if os.name == "nt":
+            try:
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        self.f.close()
+        self.f = None
+
+
+BUSY = "BUSY: another easel run is going on this computer. Nothing was read. Run easel again when it has finished."
+
+
+def end_stray_chrome(profile: Path):
+    """End a Chrome that an earlier easel run left open on its profile. A new Chrome on that profile would hand its
+    work to the old one and stop. Only easel uses the profile, and this run holds the lock. macOS and Linux only."""
+    if os.name == "nt":
+        return
+    try:
+        pid = int(os.readlink(str(profile / "SingletonLock")).rsplit("-", 1)[1])
+        cmd = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return
+    if "--user-data-dir=" + str(profile) not in cmd:
+        return
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.1)
+
+
+def make_profile(profile: Path):
+    """easel's own Chrome profile. Chrome encrypts its cookies with its key in the system keychain."""
+    prefs = profile / "Default" / "Preferences"
+    if not prefs.exists():
+        write_text(prefs, json.dumps(CHROME_PREFS))
+    if os.name != "nt":
+        profile.chmod(0o700)
+
+
+def chrome_or_stop():
+    """Google Chrome and its extra settings, or a stop with a line that says why."""
+    exe = find_chrome()
+    if not exe:
+        say("CHROME_NEEDED: easel opens Canvas in Google Chrome, and this computer has no Google Chrome. "
+            "Install it from https://www.google.com/chrome/, then run easel again. Nothing was read.")
+        sys.exit(2)
+    extra = []
+    if sys.platform.startswith("linux"):
+        store = linux_password_store()
+        if not store:
+            say("NO_KEYRING: this computer has no desktop keyring, so easel keeps no Canvas sign-in here. Nothing was read. "
+                f"Use easel's bookmark instead: {self_command('bookmark')} shows how to add it.")
+            sys.exit(2)
+        extra.append("--password-store=" + store)
+    return exe, extra
+
+
+def on_canvas(where):
+    """True when the page is a loaded Canvas page of this run's site, other than the sign-in page."""
+    if not where or where[1] != "complete":
+        return False
+    u, o = urllib.parse.urlsplit(where[0]), urllib.parse.urlsplit(ORIGIN)
+    return u.scheme == o.scheme and u.netloc.lower() == o.netloc.lower() and not u.path.startswith("/login")
+
+
+def grant_helper(chrome):
+    """A hidden Chrome cannot show Chrome's "Apps on device" box. Allow the Canvas site to reach the helper (Q8)."""
+    for name in ("loopback-network", "local-network-access"):
+        try:
+            chrome.call("Browser.setPermission", {"permission": {"name": name}, "setting": "granted", "origin": ORIGIN})
+        except RuntimeError:
+            pass
+
+
+def canvas_state(tab, seconds=60):
+    """Open Canvas. Returns "in" when easel's sign-in works, "out" when a sign-in page waits for the student,
+    or what went wrong. A sign-in that the university renews with no page for the student counts as "in" (Q8 t13)."""
+    err = tab.go(ORIGIN + "/")
+    if err and err != "net::ERR_ABORTED":
+        return f"Chrome could not open {ORIGIN} ({err})"
+    t0 = time.time()
+    last, since = None, time.time()
+    while time.time() - t0 < seconds:
+        tab.chrome.wait(0.5)
+        w = tab.where()
+        if w != last:
+            last, since = w, time.time()
+        if on_canvas(w):
+            status = tab.js(SELF_JS)
+            if status == 200:
+                return "in"
+            if status in (401, 403):
+                return "out"
+            return f"Canvas answered HTTP {status}" if status else "Canvas did not answer"
+        if w and w[0].startswith("chrome-error:"):
+            return f"Chrome could not open {ORIGIN}"
+        if w and w[1] == "complete" and time.time() - since > 8:
+            return "out"
+    return f"Canvas did not open within {seconds} s"
+
+
+def no_signin_line():
+    return f"To use easel with no saved sign-in, run {self_command('bookmark')}."
+
+
+def signin_window(exe, profile, extra=(), minutes=SIGNIN_MINUTES):
+    """Open a Chrome window on easel's profile at Canvas, for the student's sign-in. True when Canvas answers as signed in.
+    easel types nothing into the sign-in page."""
+    say("A Chrome window opens on Canvas. Sign in there. easel carries on by itself when Canvas opens.")
+    chrome = Chrome(exe, profile, visible=True, extra=extra)
+    try:
+        tab = Tab(chrome)
+        tab.go(ORIGIN + "/")
+        try:
+            chrome.call("Page.bringToFront", session=tab.session)
+        except RuntimeError:
+            pass
+        deadline = time.time() + minutes * 60
+        while time.time() < deadline:
+            chrome.wait(2)
+            w = tab.where()
+            if on_canvas(w) and tab.js(SELF_JS) == 200:
+                tab.tidy()
+                write_text(STATE / "signin.json", json.dumps({"canvas": ORIGIN, "signed_in": datetime.now(TZ).isoformat(timespec="seconds"),
+                                                              "chrome": chrome_version(Path(exe))}, indent=1))
+                say(f"Signed in to Canvas. easel keeps this sign-in in its own Chrome profile, {short_path(profile)}.")
+                return True
+            if w is None and not tab.is_open():
+                say("The Chrome window closed before the sign-in finished. Nothing was read. " + no_signin_line())
+                return False
+        say(f"No sign-in after {minutes} minutes. The window closes now. Nothing was read. " + no_signin_line())
+        return False
+    except ChromeGone:
+        say("The Chrome window closed before the sign-in finished. Nothing was read. " + no_signin_line())
+        return False
+    finally:
+        chrome.close()
+
+
+def signin_needed():
+    say("SIGNIN_NEEDED: easel has no working Canvas sign-in on this computer. Nothing was read. "
+        f"When the student is at the computer, run: {self_command('signin')}. Then run this command again. "
+        f"For runs with no saved sign-in, the student runs {self_command('bookmark')} instead.")
+    return 3
+
+
+def open_canvas(exe, profile, extra, downloads):
+    """A hidden Chrome on easel's profile with Canvas open. Returns the Chrome, its page and the sign-in state."""
+    chrome = Chrome(exe, profile, extra=extra)
+    try:
+        grant_helper(chrome)
+        # Nothing this Chrome saves goes to the student's own Downloads folder.
+        chrome.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads), "eventsEnabled": True})
+        tab = Tab(chrome)
+        return chrome, tab, canvas_state(tab)
+    except BaseException:
+        chrome.close()
+        raise
+
+
+def viewer_page(chrome, tab, js, folder, run_ref, doc):
+    """One marked document, open as a page of its own: its annotations and marked-up PDF, as viewer.js reports them."""
+    one = json.dumps({"run": run_ref, "docs": [doc]})
+    tab.go("about:blank")
+    tab.go(doc["url"] + "#easel=" + urllib.parse.quote(one))
+    tab.wait_for(lambda w: bool(w) and "canvadocs" in urllib.parse.urlsplit(w[0]).netloc and w[1] == "complete", 60)
+    r = None
+    for _ in range(20):
+        try:
+            r = tab.js(js)
+        except RuntimeError as e:
+            r = "ERROR " + str(e)
+        if r and not str(r).startswith("NOT_READY"):
+            break
+        chrome.wait(1.5)
+    if not str(r).startswith(("STARTED", "RUNNING")):
+        return {"key": doc.get("key"), "status": "the document viewer did not open"}
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        chrome.wait(0.5)
+        for f in folder.glob("easel-feedback-*.json"):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue        # Chrome is still writing it
+            f.unlink()
+            got = dict((data.get("results") or [{}])[0])
+            got["key"] = doc.get("key")
+            return got
+    return {"key": doc.get("key"), "status": "the document viewer saved nothing"}
+
+
+def viewer_pages(chrome, tab, run, downloads, feedback):
+    """Collect annotated feedback with each marked document open as a page of its own. Frames would need third-party
+    cookies (Q8 t1, t2). The results go into the one file that the helper waits for."""
+    w = tab.wait_for(lambda w: bool(w) and "#easel=" in w[0], 60)
+    if not w:
+        return
+    try:
+        cfg = json.loads(urllib.parse.unquote(w[0].split("#easel=", 1)[1]))
+    except ValueError:
+        return
+    js = (HERE / "viewer.js").read_text(encoding="utf-8")
+    results = [viewer_page(chrome, tab, js, downloads, cfg.get("run") or run.id, doc) for doc in cfg.get("docs") or []]
+    tmp = feedback / ".merged.tmp"
+    write_text(tmp, json.dumps({"easel": "feedback", "run": run.id, "results": results}))
+    os.replace(tmp, feedback / f"easel-feedback-{run.id}.json")
+
+
+def serve_in_thread(sargs, box, stop, dirs):
+    try:
+        serve(sargs, ready=lambda srv: box.__setitem__("srv", srv), stop=stop, feedback_dirs=dirs)
+    except Exception:
+        box["error"] = traceback.format_exc()
+
+
+def unit_steps(srv, read, written):
+    """One line for each unit when its Canvas data arrives, and one when its notes are written (owner, 2026-10-19)."""
+    for u in srv.units.values():
+        if getattr(u, "need_n", None) is not None and u.code not in read:
+            read.add(u.code)
+            k = getattr(u, "need_n", 0)
+            say(f"{u.code}: read" + (f", downloading {k} file{'s' if k != 1 else ''}." if k else "."))
+        if (u.done or u.error) and u.code not in written and not getattr(u, "stopped", None):
+            written.add(u.code)
+            say(f"{u.code}: notes written." if u.done else f"{u.code}: failed.")
+
+
+def watch_run(chrome, tab, run, box, helper, downloads, feedback):
+    """Run the browser script in the hidden Chrome. Print one line per step (owner, 2026-10-19) until the helper finishes.
+    Returns None when the helper finished, else why the run stopped."""
+    for _ in range(100):
+        if "srv" in box or not helper.is_alive():
+            break
+        time.sleep(0.1)
+    srv = box.get("srv")
+    if srv is None:
+        return "the helper did not start"
+    n = len(srv.units)
+    say(f"Reading {n} unit{'s' if n != 1 else ''} from Canvas.")
+    loader = loader_js(srv.port, run.id)
+    res = str(tab.js(loader[len("await "):] if loader.startswith("await ") else loader))
+    if not res.startswith(("PERMISSION_GRANTED", "PERMISSION_UNKNOWN")):
+        return f"Canvas could not reach easel ({res[:120]})"
+    t0 = time.time()
+    read, written = set(), set()
+    connected = viewer = False
+    while helper.is_alive():
+        chrome.wait(0.5)
+        connected = connected or srv.connected
+        if not connected and time.time() - t0 > 60:
+            return "the Canvas page did not reach easel"
+        unit_steps(srv, read, written)
+        st = run.status()
+        if st.get("state") == "login":
+            return "Canvas asked for a new sign-in"
+        if st.get("state") == "viewer" and not viewer:
+            viewer = True
+            k = st.get("viewer") or 0
+            say(f"Collecting annotated feedback: {k} document{'s' if k != 1 else ''}.")
+            viewer_pages(chrome, tab, run, downloads, feedback)
+    return None
+
+
+def run_in_chrome(args, ask, exe, extra, root, units):
+    import signal
+    import types
+    profile = chrome_profile()
+    if not (profile / "Default").is_dir():
+        if not ask:
+            return signin_needed()
+        make_profile(profile)
+        say("First run: easel signs in to Canvas once, in its own Chrome window, and keeps that sign-in for later runs. "
+            f"To keep no sign-in, close the window and run {self_command('bookmark')}.")
+        if not signin_window(exe, profile, extra):
+            return 3
+    end_stray_chrome(profile)
+    run = Run(getattr(args, "run", None) or new_run_id())
+    downloads, feedback = run.dir / "downloads", run.dir / "feedback"
+    downloads.mkdir(exist_ok=True)
+    feedback.mkdir(exist_ok=True)
+    stop = threading.Event()
+    stop.reason = ""
+    box, helper, chrome, tab = {}, None, None, None
+    code, why = 0, None
+    try:
+        say("Opening Canvas in easel's own Chrome.")
+        chrome, tab, state = open_canvas(exe, profile, extra, downloads)
+        if state == "out":
+            tab.tidy()
+            chrome.close()
+            if not ask:
+                return signin_needed()
+            say("easel's Canvas sign-in has ended.")
+            if not signin_window(exe, profile, extra):
+                return 3
+            chrome, tab, state = open_canvas(exe, profile, extra, downloads)
+        if state == "out":
+            say(f"Canvas still asks for a sign-in. Nothing was read. Run {self_command('signin')}, then run easel again.")
+            return 3
+        if state != "in":
+            say(f"{state}. Nothing was read. Check the internet connection, then run easel again.")
+            return 1
+        say("Signed in to Canvas.")
+        sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=free_port(args.port), canvas=ORIGIN,
+                                      media=args.media, tidy=args.tidy, no_feedback=args.no_feedback, refresh_feedback=args.refresh_feedback,
+                                      reset_edited=args.reset_edited, full=args.full, run=run.id)
+        helper = threading.Thread(target=serve_in_thread, args=(sargs, box, stop, [feedback]), daemon=True)
+        helper.start()
+        why = watch_run(chrome, tab, run, box, helper, downloads, feedback)
+        code = 3 if why == "Canvas asked for a new sign-in" else (1 if why else 0)
+    except KeyboardInterrupt:
+        why, code = "you cancelled the run", 130
+    except ChromeGone:
+        why, code = "Chrome closed during the run", 1
+    except Exception as e:
+        why, code = f"easel stopped on an error ({e.__class__.__name__}: {e})", 1
+    finally:
+        try:
+            # A second Ctrl-C must not stop easel while a unit writes its notes.
+            old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except ValueError:
+            old = None
+        if chrome is not None:
+            if not why:
+                tab.tidy()
+            chrome.close()        # first, so that nothing more reaches the helper
+        if helper is not None and helper.is_alive():
+            stop.reason = why or "the run stopped"
+            if code == 130:
+                say("Cancelled. A unit that is writing its notes finishes them first.")
+            stop.set()
+            helper.join(timeout=660)
+        shutil.rmtree(downloads, ignore_errors=True)
+        if helper is None:
+            shutil.rmtree(run.dir, ignore_errors=True)       # nothing was read: no run to keep
+        if old is not None:
+            signal.signal(signal.SIGINT, old)
+    if helper is None:
+        if code == 130:
+            say("Cancelled. Nothing was read.")
+        elif why:
+            say(why[0].upper() + why[1:] + ". Nothing was read.")
+        return code
+    st = run.status()
+    if st.get("summary"):
+        say(st["summary"])
+        if ask and "SCALE_NEEDED" in st["summary"]:
+            ask_scale(args.units, root)
+    else:
+        say("easel stopped: " + (why or "the helper failed") + ".")
+        if box.get("error"):
+            say(box["error"].strip().splitlines()[-1])
+    if code == 3:
+        if ask:
+            say("Run easel again: it opens the sign-in window.")
+        else:
+            signin_needed()
+    return code
+
+
+def watch_bookmark(run, box, helper, stop, ask, save_asks):
+    """Tell the student when to click the bookmark, and print one line per step until the helper finishes.
+    Returns None when the helper finished, else why the run stopped."""
+    for _ in range(100):
+        if "srv" in box or not helper.is_alive():
+            break
+        time.sleep(0.1)
+    srv = box.get("srv")
+    if srv is None:
+        return "the helper did not start"
+
+    def tell(student, agent):
+        say(student if ask else "BOOKMARK_CLICK: " + agent)
+
+    limit, mins = BOOKMARK_MINUTES * 60, f"{BOOKMARK_MINUTES} minutes"
+    tell(f"Click the easel bookmark on any Canvas page in Chrome. easel waits up to {mins}.",
+         f"ask the student to click the easel bookmark on any Canvas page in Chrome. easel waits up to {mins} for the click.")
+    since = time.time()
+    read, written = set(), set()
+    connected = login = viewer = False
+    while helper.is_alive():
+        time.sleep(0.5)
+        if srv.connected and not connected:
+            connected, login = True, False
+            n = len(srv.units)
+            say(f"Reading {n} unit{'s' if n != 1 else ''} from Canvas.")
+        st = run.status()
+        if st.get("state") == "login" and not login:
+            # The browser script found no Canvas sign-in. The helper waits for the next click.
+            login, connected, since = True, False, time.time()
+            tell("Canvas says this Chrome is not signed in. Sign in to Canvas in Chrome, then click the bookmark again.",
+                 "Canvas says the student's Chrome is not signed in. Ask the student to sign in to Canvas, then click the easel bookmark again.")
+        if not connected and time.time() - since > limit:
+            return f"nobody clicked the easel bookmark within {mins}"
+        if connected and not srv.all_done.is_set() and time.time() - srv.last > BOOKMARK_SILENT:
+            return "the Canvas tab closed or left Canvas during the run"
+        unit_steps(srv, read, written)
+        if st.get("state") == "viewer" and not viewer:
+            viewer, since = True, time.time()
+            k = st.get("viewer") or 0
+            docs = f"{k} marked document{'s' if k != 1 else ''}"
+            tell(f"Chrome now shows Canvas's document viewer. Click the easel bookmark there once more, to collect the feedback on {docs}.",
+                 f"ask the student to click the easel bookmark once more, on the document viewer page that Chrome now shows ({docs}).")
+            if save_asks:
+                say("If Chrome asks where to save a file, click Save." if ask else "If Chrome asks where to save a file, the student clicks Save.")
+        if viewer and not stop.is_set() and not st.get("feedback_done") and time.time() - since > limit:
+            # The notes are written. The summary says that the feedback did not arrive; the next run asks for it again.
+            stop.set()
+    return None
+
+
+def bookmark_run(args, ask, root):
+    """The whole update with the bookmark (Q29). The student's own Chrome reads Canvas, and easel keeps no sign-in."""
+    import signal
+    import types
+    run = Run(getattr(args, "run", None) or new_run_id())
+    dirs, save_asks = download_dirs()
+    stop = threading.Event()
+    stop.reason = ""
+    box = {}
+    sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=free_port(args.port), canvas=ORIGIN,
+                                  media=args.media, tidy=args.tidy, no_feedback=args.no_feedback, refresh_feedback=args.refresh_feedback,
+                                  reset_edited=args.reset_edited, full=args.full, run=run.id, bookmark=True)
+    helper = threading.Thread(target=serve_in_thread, args=(sargs, box, stop, dirs), daemon=True)
+    code, why = 0, None
+    try:
+        helper.start()
+        why = watch_bookmark(run, box, helper, stop, ask, save_asks)
+        code = 1 if why else 0
+    except KeyboardInterrupt:
+        why, code = "you cancelled the run", 130
+    finally:
+        try:
+            # A second Ctrl-C must not stop easel while a unit writes its notes.
+            old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except ValueError:
+            old = None
+        if helper.is_alive():
+            stop.reason = why or "the run stopped"
+            if code == 130:
+                say("Cancelled. A unit that is writing its notes finishes them first.")
+            stop.set()
+            helper.join(timeout=660)
+        if old is not None:
+            signal.signal(signal.SIGINT, old)
+    st = run.status()
+    if st.get("summary"):
+        say(st["summary"])
+        if ask and "SCALE_NEEDED" in st["summary"]:
+            ask_scale(args.units, root)
+    else:
+        say("easel stopped: " + (why or "the helper failed") + ".")
+        if box.get("error"):
+            say(box["error"].strip().splitlines()[-1])
+    srv = box.get("srv")
+    if srv is not None and srv.bookmark_seen and srv.bookmark_seen != bookmark_code()[1]:
+        say(f"Your easel bookmark is from an older easel. Run {self_command('bookmark')} and drag the new button to the bookmarks bar.")
+    return code
+
+
+# ---------------------------------------------------------------- runs that an agent follows (Q30)
+# An agent's command stops after a few minutes, and the agent sees its output only at the end. With --background,
+# `run` starts the update as a program of its own and prints its lines as they come. The command returns when the
+# update ends, when the student has to click the bookmark, or after BACKGROUND_MAX seconds. `wait --run ID`
+# prints the lines that came since, the same way.
+
+BACKGROUND_MAX = 540                   # seconds: under the 10 minutes that Claude Code allows one command
+STUDENT_STEP = ("BOOKMARK_CLICK:",)    # a line that the agent passes to the student at once
+
+
+def background_dir(bid):
+    return STATE / "background" / bid
+
+
+def process_alive(pid):
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259           # STILL_ACTIVE
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def start_background(args):
+    """Start this run as a program of its own, then follow its output."""
+    top = STATE / "background"
+    top.mkdir(parents=True, exist_ok=True)
+    week = time.time() - 7 * 86400
+    for d in top.iterdir():
+        try:
+            if d.is_dir() and d.stat().st_mtime < week:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+    bid = new_run_id()
+    d = background_dir(bid)
+    d.mkdir()
+    cmd = [sys.executable, str(HERE / "easel.py")] + sys.argv[1:] + ["--no-update", "--run", bid]
+    env = dict(os.environ, EASEL_BACKGROUND=bid, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    kw = dict(creationflags=0x00000008 | 0x00000200) if os.name == "nt" else dict(start_new_session=True)
+    with open(d / "output.txt", "wb") as out:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, **kw)
+    write_text(d / "pid", str(p.pid))
+    return follow(bid, BACKGROUND_MAX, p)
+
+
+def follow(bid, limit, proc=None):
+    """Print the run's new lines. Returns its exit code when it has ended, else 0 after a STILL_RUNNING line."""
+    d = background_dir(bid)
+    try:
+        offset = int((d / "offset").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        offset = 0
+    try:
+        pid = int((d / "pid").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pid = 0
+    t0, hand_back = time.time(), None
+    while True:
+        # Look for the end first, so that no line written before it is missed.
+        ended = (d / "end").exists() or not (proc.poll() is None if proc else process_alive(pid))
+        try:
+            with open(d / "output.txt", "rb") as f:
+                f.seek(offset)
+                data = f.read()
+        except OSError:
+            data = b""
+        if not ended:
+            data = data[:data.rfind(b"\n") + 1]        # whole lines only while the run goes on
+        if data:
+            offset += len(data)
+            write_text(d / "offset", str(offset))
+            for line in data.decode("utf-8", "replace").splitlines():
+                say(line)
+                if line.startswith(STUDENT_STEP):
+                    hand_back = time.time() + 1.5        # a second line can follow, such as the Save box
+        if ended:
+            try:
+                return int((d / "end").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                say(f"easel stopped without a summary. Its output is in {short_path(d / 'output.txt')}. Run easel again.")
+                return 1
+        if (hand_back and time.time() >= hand_back) or time.time() - t0 > limit:
+            say(f"STILL_RUNNING: easel goes on in the background. Run {self_command('wait')} --run {bid} to follow it.")
+            return 0
+        time.sleep(0.25)
+
+
+def cmd_run(args):
+    """The whole update in easel's own hidden Chrome, with the saved sign-in (Q27)."""
+    ask = interactive(args)
+    msg = None if args.no_update else check_update()
+    if msg and msg.startswith(("easel updated", "easel repaired")):
+        # This helper's own files changed. Run again from the new files.
+        say(msg)
+        p = subprocess.Popen([sys.executable, str(HERE / "easel.py")] + sys.argv[1:], env=dict(os.environ, EASEL_NO_UPDATE="1"))
+        while True:
+            try:
+                return p.wait()
+            except KeyboardInterrupt:
+                continue        # the new copy gets the same Ctrl-C and stops the run
+    if args.background and not os.environ.get("EASEL_BACKGROUND"):
+        if msg:
+            say(msg)
+        return start_background(args)
+    bookmark = bool(load_config().get("bookmark"))
+    # A bookmark run uses the student's own Chrome, so it needs neither easel's Chrome nor a keyring.
+    exe, extra = (None, []) if bookmark else chrome_or_stop()
+    lock = RunLock()
+    if not lock.take():
+        say(BUSY)
+        return 2
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        clear_old_staging()
+        root, units = setup_run(args, ask=ask)
+        print_plan(root, units, msg)
+        if bookmark:
+            code = bookmark_run(args, ask, root)
+        else:
+            code = run_in_chrome(args, ask, exe, extra, root, units)
+        if code == 0 and not ask and is_installed_copy() and path_unanswered():
+            say(path_question())
+        return code
+    except KeyboardInterrupt:
+        say("Cancelled. Nothing was read.")
+        return 130
+    finally:
+        lock.release()
+
+
+def cmd_signin(args):
+    """Open the sign-in window on demand (Q27)."""
+    exe, extra = chrome_or_stop()
+    cfg = load_config()
+    canvas = args.canvas or cfg.get("canvas")
+    if not canvas:
+        if not interactive(args):
+            say("CANVAS_NEEDED: ask the user for their Canvas address, such as https://canvas.qut.edu.au, then run signin again with --canvas.")
+            return 2
+        canvas = ask_canvas()
+    set_origin(canvas)
+    if not cfg.get("canvas"):
+        cfg["canvas"] = ORIGIN
+        save_config(cfg)
+    lock = RunLock()
+    if not lock.take():
+        say(BUSY)
+        return 2
+    try:
+        profile = chrome_profile()
+        make_profile(profile)
+        end_stray_chrome(profile)
+        # An agent's command stops after 10 minutes, so the window closes a minute before that.
+        if not signin_window(exe, profile, extra, SIGNIN_MINUTES if interactive(args) else SIGNIN_MINUTES - 1):
+            return 3
+        cfg = load_config()
+        if cfg.pop("bookmark", None):
+            save_config(cfg)
+            say("easel uses this saved sign-in from now on. You can remove the easel bookmark from Chrome.")
+        return 0
+    except KeyboardInterrupt:
+        say("Cancelled. Nothing was read.")
+        return 130
+    finally:
+        lock.release()
+
+
+def usage():
+    return "\n".join([
+        "easel copies your Canvas units into Markdown notes.",
+        f"  {run_example():<32} update the notes for these units",
+        f"  {self_command('signin'):<32} sign in to Canvas again, in easel's own Chrome window",
+        f"  {self_command('bookmark'):<32} use a bookmark in your own Chrome, with no saved sign-in",
+        f"  {self_command('update'):<32} install the newest easel now",
+        "Add --full to read everything on Canvas again, or --media to download video and audio too.",
+    ])
+
+
+def run_example():
+    return f"{self_command('run')} IFB201 IFB220"
 
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(prog="easel")
+    ap = argparse.ArgumentParser(prog="easel", description="easel copies your Canvas units into Markdown notes.")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("start", "_serve"):
+    for name in ("run", "start", "_serve"):
         p = sp.add_parser(name)
         p.add_argument("units", nargs="+")
         p.add_argument("--root")
         p.add_argument("--target")
-        p.add_argument("--port", type=int, default=8765)
+        p.add_argument("--port", type=int, default=DEFAULT_PORT)
         p.add_argument("--canvas")
         p.add_argument("--media", action="store_true", help="also download video, audio and files over 100 MB")
         p.add_argument("--tidy", action="store_true", help="move notes and files to the standard names and folders")
         p.add_argument("--no-feedback", action="store_true", help="skip annotated feedback")
         p.add_argument("--refresh-feedback", action="store_true", help="check every marked file for annotations again")
         p.add_argument("--reset-edited", action="store_true", help="replace notes edited outside My notes; a copy goes to .easel/backups")
+        p.add_argument("--full", action="store_true", help="read everything on Canvas again, not only what changed")
         p.add_argument("--no-update", action="store_true")
         p.add_argument("--run")
+        p.add_argument("--agent", action="store_true", help="an agent runs the command: open no window and ask nothing")
+        p.add_argument("--background", action="store_true", help="for agents: return when the student must act, then follow with wait")
+    p = sp.add_parser("signin")
+    p.add_argument("--canvas")
+    p.add_argument("--agent", action="store_true")
+    p = sp.add_parser("bookmark")
+    p.add_argument("--canvas")
+    p.add_argument("--agent", action="store_true")
+    p = sp.add_parser("install")
+    p.add_argument("--path", choices=("yes", "no"), help="add easel's folder to the command path, or leave it off")
+    p.add_argument("--agent", action="store_true")
+    sp.add_parser("_launcher")
     p = sp.add_parser("wait")
     p.add_argument("--max", type=int, default=540)
     p.add_argument("--run")
@@ -3866,13 +6033,53 @@ def main():
     p.add_argument("--reset-edited", action="store_true")
     sp.add_parser("version")
     sp.add_parser("update")
-    a = ap.parse_args()
+    # The student types `easel IFB201 IFB220`: words that name no command are unit codes for `run`.
+    argv = sys.argv[1:]
+    if not argv:
+        say(usage())
+        return
+    if argv[0] not in sp.choices and argv[0] not in ("-h", "--help"):
+        argv = ["run"] + argv
+        sys.argv[1:] = argv          # a copy that starts again after an update gets the same command
+    a = ap.parse_args(argv)
+    if a.cmd in ("run", "start", "signin", "bookmark") and not interactive(a) and any(os.environ.get(k) for k in SANDBOX_ENV):
+        say(sandboxed("the agent ran easel inside its sandbox."))
+        sys.exit(2)
+    if a.cmd in ("run", "start", "signin", "bookmark", "version"):
+        ensure_launcher()
+    if a.cmd in ("run", "signin"):
+        import signal
+        # Ctrl-C, a stop from another program and a closed terminal all end the run the same way: Chrome closes and
+        # notes stay whole. SIGINT is set too, because a program started in the background ignores it otherwise (Q8 c1, c2).
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.default_int_handler)
+        if a.cmd == "signin":
+            sys.exit(cmd_signin(a))
+        # A run in the background tells the program that follows it how it ended.
+        bid = os.environ.get("EASEL_BACKGROUND") if a.background else None
+        code = 1
+        try:
+            code = cmd_run(a)
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            raise
+        finally:
+            if bid:
+                write_text(background_dir(bid) / "end", str(code))
+        sys.exit(code)
+    if a.cmd == "bookmark":
+        sys.exit(cmd_bookmark(a))
+    if a.cmd == "install":
+        sys.exit(cmd_install(a))
     if a.cmd == "start":
         cmd_start(a)
     elif a.cmd == "_serve":
         serve(a)
+    elif a.cmd == "_launcher":
+        ensure_launcher()
     elif a.cmd == "wait":
-        cmd_wait(a)
+        sys.exit(cmd_wait(a) or 0)
     elif a.cmd == "viewer-js":
         cmd_viewer_js(a)
     elif a.cmd == "scale":
@@ -3885,9 +6092,21 @@ def main():
         os.environ.pop("EASEL_NO_UPDATE", None)
         msg = check_update()
         print(msg or f"easel {VERSION} is up to date.")
+        if msg and msg.startswith(("easel updated", "easel repaired")):
+            # The new helper writes its own launcher.
+            subprocess.call([sys.executable, str(HERE / "easel.py"), "_launcher"], env=dict(os.environ, EASEL_NO_UPDATE="1"))
+        else:
+            ensure_launcher()
     else:
         print(VERSION)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PermissionError as e:
+        # An agent's sandbox refuses a write with "Operation not permitted" (Q31). A terminal shows the error itself.
+        if interactive(None):
+            raise
+        say(sandboxed(f"easel could not write {e.filename} ({e.strerror}). If the agent runs commands in a sandbox, the sandbox stopped easel.", False))
+        sys.exit(2)

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>easel: your Canvas units as Markdown notes</title>
-<meta name="description" content="easel copies your Canvas units into Markdown notes: weeks, assessments, rubrics, marks, feedback, grades, lecture transcripts and slides, in one folder per unit. Install it in Claude Code.">
+<meta name="description" content="easel copies your Canvas units into Markdown notes: weeks, assessments, rubrics, marks, feedback, grades, lecture transcripts and slides, in one folder per unit. Install it with one command.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="easel">
 <meta property="og:description" content="Your Canvas units, as clean Markdown notes. Weeks, assessments, rubrics, marks, feedback and grades, in one folder per unit.">
@@ -55,7 +55,7 @@
   /* Install */
   .panel {
     background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 20px; padding: 40px 44px;
-    display: grid; grid-template-columns: 1fr 1.1fr; gap: 44px; align-items: center;
+    display: grid; grid-template-columns: 0.8fr 1.2fr; gap: 40px; align-items: center;
     box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 24px 48px -32px rgba(0,0,0,.3);
   }
   .panel h2 { margin: 0 0 12px; font-size: 32px; }
@@ -70,8 +70,12 @@
   .big span { font-size: 22px; line-height: 1; opacity: .9; }
   .alt { display: block; margin: 14px 2px 22px; font-size: 15px; font-weight: 500; color: var(--muted); }
   .alt:hover { color: var(--accent); }
+  .os { display: inline-flex; gap: 4px; padding: 4px; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
+  .os button { font: inherit; font-size: 14px; font-weight: 600; padding: 6px 14px; border: 0; border-radius: 999px; background: none; color: var(--muted); cursor: pointer; }
+  .os button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
   .copy { display: flex; gap: 8px; align-items: stretch; }
-  .copy code { flex: 1; background: var(--code); border-radius: 10px; padding: 11px 14px; overflow-wrap: anywhere; font-size: 14px; }
+  .copy code { flex: 1; background: var(--code); border-radius: 10px; padding: 13px 14px; overflow-wrap: anywhere; font-size: 14px; }
+  .hint { margin: 14px 2px 0; font-size: 15px; color: var(--muted); }
   .copy button {
     font: inherit; font-size: 14px; font-weight: 600; padding: 0 16px; border-radius: 10px; cursor: pointer;
     border: 1px solid var(--line); background: var(--panel); color: var(--fg);
@@ -84,6 +88,7 @@
   details { margin: 18px 0 0; }
   summary { cursor: pointer; font-weight: 600; color: var(--muted); }
   details p { margin: 14px 0 6px; }
+  details .alt { margin: 4px 2px 0; }
   details pre { margin: 0 0 10px; }
 
   /* Run */
@@ -141,62 +146,77 @@
   <section id="install">
     <div class="panel">
       <div>
-        <h2>Install in Claude Code</h2>
-        <p>One click. Claude Code opens with the install line typed in. Press Enter and you are done.</p>
+        <h2>Install</h2>
+        <p>One command in a terminal. It installs the easel command, and the easel skill for Claude Code, Codex and Antigravity CLI. It asks once before it adds easel to your command path.</p>
       </div>
       <div>
-        <a class="big" href="claude://code/new?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">Open in the Claude Code app <span>→</span></a>
-        <a class="alt" href="claude-cli://open?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">or open Claude Code in a terminal</a>
+        <div class="os" role="group" aria-label="Your system">
+          <button type="button" id="os-unix" aria-pressed="true">macOS or Linux</button>
+          <button type="button" id="os-win" aria-pressed="false">Windows</button>
+        </div>
         <div class="copy">
-          <code id="line">Install easel from https://github.com/adamalshoomary/easel.</code>
+          <code id="line">curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh</code>
           <button id="copy" type="button">Copy</button>
         </div>
+        <p class="hint" id="where">Paste it into Terminal and press Return.</p>
       </div>
     </div>
     <ul class="chips" aria-label="You need">
-      <li>Claude Code on a paid plan</li>
-      <li><a href="https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn">Claude in Chrome</a>, signed in</li>
+      <li>Google Chrome</li>
       <li>Python 3.8 or newer</li>
       <li>macOS, Windows or Linux</li>
     </ul>
     <details>
       <summary>Other ways to install</summary>
-      <p>macOS or Linux:</p>
-      <pre>curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh</pre>
-      <p>Windows, in PowerShell:</p>
-      <pre>irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex</pre>
-      <p>With Node.js, on any system:</p>
+      <p>In Claude Code. It opens with the install line typed in:</p>
+      <a class="alt" href="claude://code/new?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">Open in the Claude Code app →</a>
+      <a class="alt" href="claude-cli://open?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">Open Claude Code in a terminal →</a>
+      <p>With Node.js, on any system. Then type <code>/easel</code> and your unit codes in Claude Code once:</p>
       <pre>npx skills add adamalshoomary/easel -g</pre>
     </details>
   </section>
 
   <section class="run">
     <h2>Then run it</h2>
-    <p>Open a new Claude Code chat in your notes folder. Type your unit codes and your Canvas address.</p>
+    <p>Open a new terminal. Type easel and your unit codes.</p>
     <div class="term" aria-label="Example command">
       <div class="bar"><i></i><i></i><i></i></div>
-      <pre><span class="pr">❯</span><span class="cmd">/easel IFB201 IFB220 --canvas https://canvas.qut.edu.au</span></pre>
+      <pre><span class="pr">❯</span><span class="cmd">easel IFB201 IFB220</span></pre>
     </div>
     <div class="three">
-      <div><b>Later runs</b><span>Type the unit codes only. The Canvas address and the folder are kept from the first run.</span></div>
-      <div><b>First run</b><span>If Chrome asks about other apps and services on this device, click <b style="display:inline;font-size:inherit;margin:0">Allow</b>. If Canvas shows its sign-in page, sign in.</span></div>
-      <div><b>If a safety check stops it</b><span>Run the same command again in a new chat.</span></div>
+      <div><b>First run</b><span>easel asks for your Canvas address and your notes folder. Then it opens Chrome on Canvas: sign in there once.</span></div>
+      <div><b>Later runs</b><span>No window and no clicks. easel keeps its sign-in in its own Chrome profile.</span></div>
+      <div><b>No saved sign-in</b><span>Run <code>easel bookmark</code>. Each update then takes one click on a bookmark in your Chrome.</span></div>
     </div>
+    <p class="hint">In Claude Code, type <code>/easel IFB201 IFB220</code> instead. In Codex, type <code>$easel IFB201 IFB220</code>. In Antigravity CLI, start <code>agy</code> in your home folder, then type <code>/easel IFB201 IFB220</code>. The agent runs the same command.</p>
   </section>
 
   <footer>
-    <p><a href="https://github.com/adamalshoomary/easel">easel on GitHub</a>, with privacy notes and limits · MIT licence</p>
+    <p><a href="https://github.com/adamalshoomary/easel">easel on GitHub</a>, with privacy notes and limits · Tested live on macOS with QUT Canvas · MIT licence</p>
   </footer>
 </main>
 <script>
+  const LINES = {
+    unix: ["curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh", "Paste it into Terminal and press Return."],
+    win: ["irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex", "Paste it into PowerShell and press Enter."],
+  };
+  const line = document.getElementById("line");
+  function show(os) {
+    line.textContent = LINES[os][0];
+    document.getElementById("where").textContent = LINES[os][1];
+    document.getElementById("os-unix").setAttribute("aria-pressed", String(os === "unix"));
+    document.getElementById("os-win").setAttribute("aria-pressed", String(os === "win"));
+  }
+  document.getElementById("os-unix").addEventListener("click", () => show("unix"));
+  document.getElementById("os-win").addEventListener("click", () => show("win"));
+  if (/Win/.test(navigator.platform || navigator.userAgent)) show("win");
   document.getElementById("copy").addEventListener("click", async (e) => {
-    const text = document.getElementById("line").textContent;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(line.textContent);
       e.target.textContent = "Copied";
     } catch (err) {
       const range = document.createRange();
-      range.selectNodeContents(document.getElementById("line"));
+      range.selectNodeContents(line);
       const sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(range);

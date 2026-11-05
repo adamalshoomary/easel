@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Stage the files that an easel release carries, and serve them the way GitHub does.
 
-A release holds its files flat: VERSION, SKILL.md, easel.py, scrape.js, viewer.js, install.sh
-and install.ps1. The release workflow uploads them. CI serves them on 127.0.0.1, then installs
-easel from that address the same way a student installs it from GitHub.
+A release holds its files flat: VERSION, SKILL.md, claude-in-chrome.md, easel.py, scrape.js,
+viewer.js, install.sh and install.ps1. The release workflow uploads them. The helper writes the
+easel command itself, so the release carries no launcher file. CI serves the files on 127.0.0.1,
+then installs easel from that address the same way a student installs it from GitHub.
 
     python easel/tools/release_files.py OUT_DIR
     python easel/tools/release_files.py OUT_DIR --serve PORT
@@ -22,6 +23,7 @@ KIT = EASEL / "skills" / "easel"
 FILES = {
     "VERSION": KIT / "VERSION",
     "SKILL.md": KIT / "SKILL.md",
+    "claude-in-chrome.md": KIT / "claude-in-chrome.md",
     "easel.py": KIT / "scripts" / "easel.py",
     "scrape.js": KIT / "scripts" / "scrape.js",
     "viewer.js": KIT / "scripts" / "viewer.js",

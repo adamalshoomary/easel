@@ -7,105 +7,91 @@ allowed-tools: Bash, Read, AskUserQuestion, mcp__claude-in-chrome__tabs_context_
 
 # easel
 
-Run every step yourself, in this session. Do not spawn subagents. Do not read, explain or change the code. A normal run takes about eight tool calls. Keep messages to the user short and plain.
+Run every step yourself, in this session. Do not spawn subagents. Do not read, explain or change the code. A normal run takes two or three tool calls. Keep messages to the user short and plain.
 
-## Current support and known limits
-
-v4 uses Claude Code and Claude in Chrome. Installing this skill in another agent does not provide the browser tools.
-
-Keep using the current workflow until a tested replacement ships. Do not invent browser integrations for other agents.
+The easel command does the whole update. It reads Canvas in its own Chrome, with a sign-in that it keeps on this computer. This file starts the command and passes its questions to the user.
 
 ## Terms
 
 - **Kit**: `${CLAUDE_SKILL_DIR}`. If that text appears unchanged, the kit is the folder that holds this file.
-- **Helper**: `<kit>/scripts/easel.py`.
-- **PY**: the Python command that works on this computer. Step 1 finds it.
-- **Tab**: the Chrome tab that you open for Canvas.
+- **EASEL**: the easel command. In every command below, write `"${EASEL_HOME:-$HOME/.easel}/bin/easel"` in place of `EASEL`, with the quotes.
 
 ## Values
 
 Take each value from the user's message or from the prompt that loaded this skill.
 
 - **UNIT CODES**: one or more codes, such as `IFB201 IFB220`. If none are given, ask the user with `AskUserQuestion`.
-- **CANVAS URL**: such as `https://canvas.qut.edu.au`. Optional after the first run, because the helper remembers it.
-- **NOTES FOLDER**: the folder that holds the unit folders. Optional: the helper uses the current folder or the folder from the last run.
-- **FLAGS**: `--media` also downloads video, audio and files over 100 MB. `--no-feedback` skips annotated feedback. `--refresh-feedback` checks every marked file again.
+- **CANVAS URL**: such as `https://canvas.qut.edu.au`. Optional after the first run, because easel remembers it.
+- **NOTES FOLDER**: the folder that holds the unit folders. Optional: easel uses the current folder or the folder from the last run.
+- **FLAGS**: `--media` also downloads video, audio and files over 100 MB. `--no-feedback` skips annotated feedback. `--refresh-feedback` checks every marked file again. `--full` reads everything on Canvas again. Add `--full` only if the user asks for a full read or says that a change on Canvas is missing from the notes.
 
-If the user types `update` with no unit codes, run `PY "<kit>/scripts/easel.py" update`, say the result in one sentence, and stop.
+If the user types `update` with no unit codes, run `EASEL update`, say the result in one sentence, and stop.
 
-## Step 1: find Python
+## Step 1: check the easel command
 
-1. Run `python3 --version`. If it fails, or it mentions the Microsoft Store, run `python --version`. If that fails, run `py -3 --version`.
-2. PY is the first command that prints Python 3.8 or newer.
-3. If no command works, go to "If Python is missing". Come back here when Python works.
+1. Run `EASEL version`.
+2. If it prints a version number, go to step 2.
+3. Otherwise, run `python3 --version`. If it fails, or it mentions the Microsoft Store, run `python --version`. If that fails, run `py -3 --version`.
+4. PY is the first command that prints Python 3.8 or newer. If no command works, go to "If Python is missing".
+5. Run `PY "<kit>/scripts/easel.py" install --agent`. Then go to step 2.
 
-## Step 2: start the helper
+## Step 2: run easel
 
-Run this command. Put each value in double quotes. Leave out any value that you do not have.
-
-```bash
-PY "<kit>/scripts/easel.py" start <UNIT CODES> --canvas "<CANVAS URL>" --root "<NOTES FOLDER>" <FLAGS>
-```
-
-- If the output has a line that starts with `easel updated` or `easel repaired`, tell the user that line in one sentence.
-- If the output starts with `CANVAS_NEEDED`, ask the user for the Canvas address, then run the command again with `--canvas`.
-- If the output starts with `ROOT_NEEDED`, ask the user for the notes folder, then run the command again with `--root`.
-- If the output starts with `WRONG_SITE`, the unit folder belongs to another Canvas site. Tell the user the line, ask which Canvas address or notes folder they meant, then run the command again. Nothing was read or written.
-- If the command fails with any other error, quote the error to the user and stop.
-- The last line starts with `LOADER: `. Keep the text after `LOADER: ` exactly. This text is the loader.
-
-## Step 3: open Canvas and run the loader
-
-1. Load the browser tools with one ToolSearch call: `select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__browser_batch,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__tabs_close_mcp,mcp__claude-in-chrome__list_connected_browsers`
-2. If ToolSearch returns none of these tools, go to "If the browser tools are missing".
-3. Call `tabs_context_mcp` with `createIfEmpty: true`. Use the tab that it returns.
-4. If the call fails, call `list_connected_browsers`, then call `tabs_context_mcp` once more. If it fails again, go to "If Chrome is not connected".
-5. Make one `browser_batch` call with two actions: `navigate` the tab to the CANVAS URL, then `javascript_tool` with `action: "javascript_exec"` and the loader as the text.
-6. If Claude Code denies the call, go to "If Claude Code stops the browser step".
-
-The loader returns one of these results:
-
-- `PERMISSION_GRANTED` or `PERMISSION_UNKNOWN`: go to step 4.
-- `PERMISSION_PROMPT`: tell the user: "Chrome is showing a small box under the address bar: Canvas wants to access other apps and services on this device. Click **Allow**." Then go to step 4.
-- `PERMISSION_DENIED`: go to "If Chrome blocks the connection".
-- `WRONG_PAGE`: the tab is not on Canvas. Go to "If Canvas asks the user to sign in".
-
-## Step 4: wait for the helper
-
-Run this command with a Bash timeout of 600000:
+Run this command with a Bash timeout of 600000. Put each value in double quotes. Leave out any value that you do not have.
 
 ```bash
-PY "<kit>/scripts/easel.py" wait
+EASEL <UNIT CODES> --agent --background --canvas "<CANVAS URL>" --root "<NOTES FOLDER>" <FLAGS>
 ```
 
-The first word of the output tells you what to do:
+Read every line of the output, and act on each of these lines:
 
-- `easel`: the run is finished. Go to step 5.
-- `VIEWER`: the tab is moving to Canvas's document viewer. Copy every line after `VIEWER_JS:` into one `javascript_tool` call on the tab. If Claude Code denies the call, go to "If Claude Code stops the browser step". If the result starts with `NOT_READY`, wait 3 seconds and call it again, up to five times. Then run the wait command again. If the output also says that the browser asks where to save downloads, tell the user to click **Save** in that dialog.
-- `LOGIN`: go to "If Canvas asks the user to sign in".
-- `NOT_CONNECTED`: go to "If Chrome blocks the connection".
-- `STILL_RUNNING`: run the wait command again.
+- `easel updated` or `easel repaired`: tell the user that line in one sentence.
+- `BOOKMARK_CLICK:`: tell the user the instruction after the colon, in plain words. For example: "Click the easel bookmark on any Canvas page in Chrome."
+- `If Chrome asks where to save a file`: tell the user to click **Save** in that box.
+- `CANVAS_NEEDED`: ask the user for the Canvas address with `AskUserQuestion`. Then run step 2 again with `--canvas`.
+- `ROOT_NEEDED`: ask the user for the notes folder. Do not look for the folder yourself. Then run step 2 again with `--root`.
+- `WRONG_SITE`: the unit folder belongs to another Canvas site. Tell the user the line, and ask which Canvas address or notes folder they meant. Then run step 2 again.
+- `SIGNIN_NEEDED`: go to "First sign-in".
+- `CHROME_NEEDED` or `NO_KEYRING`: easel cannot use its own Chrome on this computer. Read `<kit>/claude-in-chrome.md` and follow it.
+- `BUSY`: tell the user that another easel run is going on. Stop.
+- `SANDBOXED`: your agent ran easel inside its sandbox. Run the same command again outside the sandbox. If the user must approve that, tell the user that easel needs it to open Chrome, read Canvas and write the notes. Run every later easel command outside the sandbox too.
 
-## Step 5: report
+If the last line starts with `STILL_RUNNING:`, the update goes on. Run the wait command that the line names, with a Bash timeout of 600000. Read its output in the same way.
 
-1. Close the tab with `tabs_close_mcp`.
-2. Show the user the summary lines exactly as printed, as plain text. Do not add a list of steps that you took.
-3. Do not show the full report. Each unit folder keeps it in `.easel/report.txt`.
-4. If a line contains `SCALE_NEEDED`, ask the user for their grade scale with `AskUserQuestion`. Offer these options:
+If the output has a line that starts with `easel` and a version number, then a colon, the update has ended. Go to step 3. If the command ends with any other error, quote the error to the user and stop.
+
+## Step 3: report
+
+1. Show the user the summary exactly as printed, as plain text: from the line that starts with `easel` and a version number, to the line that starts with `Notes:`. Do not show the other lines. Do not add a list of steps that you took.
+2. Do not show the full report. Each unit folder keeps it in `.easel/report.txt`.
+3. If a line contains `SCALE_NEEDED`, ask the user for their grade scale with `AskUserQuestion`. Offer these options:
    - "1 to 7": `7:85,6:75,5:65,4:50,3:40,2:25,1:0`
    - "HD to F": `HD:85,D:75,C:65,P:50,F:0`
    - "A to F": `A:90,B:80,C:70,D:60,F:0`
-   Then run `PY "<kit>/scripts/easel.py" scale --canvas "<CANVAS URL>" --set "<the scale>"`. Then run `PY "<kit>/scripts/easel.py" refresh <UNIT CODES>`. Tell the user that the Grades notes now show the mark needed for each grade.
-5. If a line starts with `Needs you:`, tell the user each item in plain words.
-6. If a unit line contains `INCOMPLETE`, Canvas did not answer every read. The notes keep the last good copy of each part that failed, or stay as they were. Tell the user which part failed, in one sentence, and that running easel again later completes the update.
+   Then run `EASEL scale --canvas "<CANVAS URL>" --set "<the scale>"`. Then run `EASEL refresh <UNIT CODES>`. Tell the user that the Grades notes now show the mark needed for each grade.
+4. If a line starts with `Needs you:`, tell the user each item in plain words.
+5. If a unit line contains `INCOMPLETE`, Canvas did not answer every read or download. The notes keep the last good copy of each part that failed. Tell the user which part failed, in one sentence, and that running easel again later completes the update.
+6. If a line starts with `PATH_QUESTION:`, ask the user with `AskUserQuestion`: "Add easel to your command path? Then you can type easel and your unit codes in any terminal, with no agent." Offer "Yes" and "No". Run `EASEL install --path yes` or `EASEL install --path no`. Tell the user the line that the command prints about how to update the notes.
 
-## Notes that the student edited
+## First sign-in
 
-The student owns any note that they changed. Keep it exactly as they left it.
+easel keeps its own Canvas sign-in in a Chrome profile on this computer. The first run needs the user to sign in once.
 
-- Do not mention edited notes to the user. Students change notes by hand when their university changes a rule, for example about Gen AI use.
-- Do not offer to replace an edited note.
-- If the user asks to replace edited notes with the Canvas version, run `PY "<kit>/scripts/easel.py" refresh <UNIT CODES> --reset-edited`. The helper keeps a copy of each edited note in `.easel/backups`.
+1. Tell the user: "easel opens a Chrome window on Canvas. Sign in there once, and easel keeps the sign-in for later runs. To keep no sign-in, close the window."
+2. Run `EASEL signin --agent --canvas "<CANVAS URL>"` with a Bash timeout of 600000. Leave out `--canvas` if you do not have the address.
+3. If the output contains `Signed in to Canvas`, go back to step 2.
+4. Otherwise, ask the user with `AskUserQuestion`: "The sign-in window closed. How should easel read Canvas?" Offer these options:
+   - "Sign in again": easel keeps a sign-in for later runs. Go back to item 2.
+   - "Use a bookmark": easel keeps no sign-in, and each run takes one click in Chrome. Go to "Set up the bookmark".
+5. Never type a password, a code or any account detail for the user.
+
+## Set up the bookmark
+
+1. Run `EASEL bookmark --agent --canvas "<CANVAS URL>"`.
+2. The output starts with `BOOKMARK_ADD`, and it names a page that starts with `file://`.
+3. Tell the user to open that page in Google Chrome and to follow its steps: show the bookmarks bar, then drag the **easel** button to it.
+4. Ask the user with `AskUserQuestion` whether the bookmark is in the bookmarks bar. Offer "Done" and "Stop".
+5. If the user chooses "Done", go back to step 2. The run asks for a click on a Canvas page.
 
 ## If Python is missing
 
@@ -113,51 +99,20 @@ The student owns any note that they changed. Keep it exactly as they left it.
 - Windows: ask the user with `AskUserQuestion`: "easel needs Python. Install it now? About 30 MB, no admin rights needed." If the user agrees, run `winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements`. Then use `py -3` as PY.
 - Linux: tell the user to run `sudo apt install python3`, or the command for their package manager. Wait for the user to say that it is done.
 
-## If the browser tools are missing
+Then go back to step 1, item 5.
 
-The Claude in Chrome extension is not enabled in this session.
+## Notes that the student edited
 
-1. Tell the user: "easel reads Canvas through your Chrome. Type `/chrome`, choose **Enabled by default**, then tell me."
-2. If the user does not have the extension, give them this link: https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn
-3. The extension works in Chrome, Edge, Brave, Arc, Vivaldi and Opera. It needs a Claude Pro, Max, Team or Enterprise plan.
-4. When the user says that it is done, run the ToolSearch call again. If the tools appear, go back to step 3, item 3.
-5. If the tools still do not appear, tell the user to start a new chat and run easel again. The helper closes by itself after 30 minutes.
+The student owns any note that they changed. Keep it exactly as they left it.
 
-## If Chrome is not connected
-
-1. Claude Code can show its own box called "Claude wants to use your browser". If it appears, tell the user to choose **Install extension** and follow its steps.
-2. Otherwise, open the extension page for the user. On macOS run `open "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn"`. On Windows run `start "" "https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn"`. On Linux run `xdg-open` with the same link.
-3. Tell the user: "Click **Add to Chrome**, then open the extension and sign in with your Claude account. If it is already installed, open Chrome."
-4. Every 30 seconds, call `tabs_context_mcp` with `createIfEmpty: true`, up to 10 times. When it works, go back to step 3, item 5.
-5. If it still fails, tell the user: "Type `/chrome` and choose **Reconnect extension**. If that fails, restart Chrome." Wait for the user, then try once more.
-
-## If Canvas asks the user to sign in
-
-1. Tell the user: "Sign in to Canvas in the Chrome tab that I opened. I will carry on when you are in."
-2. Never type a password, a code or any account detail for the user.
-3. Every 15 seconds, run `javascript_tool` on the tab with this text: `location.origin`. Do this up to 40 times.
-4. When the result equals the CANVAS URL, run the loader again with `javascript_tool`. Then go to step 4.
-
-## If Claude Code stops the browser step
-
-Claude Code's safety check can deny the loader or the viewer script. The denial can name a rule, such as "Browser JS Exfil".
-
-1. Do not run the script again. Do not try another way to reach Canvas.
-2. Close the tab with `tabs_close_mcp`.
-3. Tell the user: "Claude Code's safety check stopped the browser step. Open a new chat in your notes folder. Run the same /easel command in the new chat."
-4. Stop. The helper closes by itself after 30 minutes.
-
-## If Chrome blocks the connection
-
-1. Tell the user: "Chrome is stopping Canvas from reaching easel on this computer. Click the icon to the left of the Canvas address, open **Site settings**, and set **Apps on device** (or **Local network access**) to **Allow**. Then tell me."
-2. When the user says that it is done, `navigate` the tab to the CANVAS URL again.
-3. Run the loader again with `javascript_tool`. Then go to step 4.
+- Do not mention edited notes to the user. Students change notes by hand when their university changes a rule, for example about Gen AI use.
+- Do not offer to replace an edited note.
+- If the user asks to replace edited notes with the Canvas version, run `EASEL refresh <UNIT CODES> --reset-edited`. easel keeps a copy of each edited note in `.easel/backups`.
 
 ## Rules
 
 - Do not create, edit, move or delete anything in a unit folder yourself.
-- The helper manages generated content in `1 Course Info/`, `2 Assessments/`, `3 Weeks/`, `Files/`, `INDEX.md` and `.easel/`.
+- easel manages generated content in `1 Course Info/`, `2 Assessments/`, `3 Weeks/`, `Files/`, `INDEX.md` and `.easel/`.
 - Folder location does not establish ownership. The student owns personal text, custom properties, edited content and unrelated files inside those folders too.
 - Send Canvas no request that changes anything.
-- Do not use any browser other than the one that the Claude in Chrome tools control.
 - If a unit fails, quote its error line to the user. Do not copy Canvas pages by hand.

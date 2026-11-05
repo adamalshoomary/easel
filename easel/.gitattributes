@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# The whole-command test compares its expected notes byte for byte. Keep their line ends on every system.
+tests/expected/** -text

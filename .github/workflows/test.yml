@@ -13,6 +13,9 @@ jobs:
         os: [ubuntu-24.04, macos-latest, windows-latest]
         python: ["3.8", "3.12"]
     runs-on: ${{ matrix.os }}
+    env:
+      # The whole-command test runs easel with the Google Chrome that each runner has. A missing Chrome fails the job.
+      EASEL_NEED_CHROME: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,13 +31,30 @@ jobs:
       - name: Install jsdom for the browser-script tests
         run: npm install --no-audit --no-fund
         working-directory: easel/tests/browser
+      # easel keeps a sign-in on Linux only with a desktop keyring, as a student's desktop has. The runner has none,
+      # so the tests start one. The runner also limits the user namespaces that Chrome's sandbox needs; a desktop does not.
+      - name: Start a desktop keyring on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon dbus-bin gnome-keyring libsecret-1-0
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Run the tests
+        if: runner.os != 'Linux'
         run: python -m unittest discover -s easel/tests -v
+      - name: Run the tests with the keyring
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- bash -c 'echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && python -m unittest discover -s easel/tests -v'
       # The installers download the release files, as they do for a student. A local server answers
       # the way GitHub releases do: a redirect, then the file as application/octet-stream.
+      # EASEL_PATH=yes answers the installer's command-path question, as a student's yes does. SHELL names the
+      # shell whose settings file gets the line; check_install.py then starts that shell and runs easel.
       - name: Install with install.sh
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          EASEL_PATH: "yes"
+          SHELL: /bin/bash
         run: |
           python easel/tools/release_files.py "$RUNNER_TEMP/release" --serve 8765 &
           for i in $(seq 1 40); do curl -fs http://127.0.0.1:8765/latest/download/VERSION >/dev/null && break; sleep 0.5; done
@@ -44,6 +64,8 @@ jobs:
       - name: Install with install.ps1 in Windows PowerShell 5.1
         if: runner.os == 'Windows'
         shell: powershell
+        env:
+          EASEL_PATH: "yes"
         run: |
           $server = Start-Process python -ArgumentList 'easel\tools\release_files.py', "$env:RUNNER_TEMP\release", '--serve', '8765' -PassThru -WindowStyle Hidden
           for ($i = 0; $i -lt 40; $i++) { try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/latest/download/VERSION | Out-Null; break } catch { Start-Sleep -Milliseconds 500 } }
@@ -53,9 +75,12 @@ jobs:
           $code = $LASTEXITCODE
           Stop-Process -Id $server.Id
           exit $code
+      # A second install finds easel's folder on the command path already, and adds it no second time.
       - name: Install with install.ps1 in PowerShell 7
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          EASEL_PATH: "yes"
         run: |
           Remove-Item -Recurse -Force "$HOME\.claude\skills\easel", "$HOME\.agents\skills\easel" -ErrorAction SilentlyContinue
           $server = Start-Process python -ArgumentList 'easel\tools\release_files.py', "$env:RUNNER_TEMP\release7", '--serve', '8766' -PassThru -WindowStyle Hidden

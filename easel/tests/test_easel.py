@@ -2,11 +2,14 @@
 
     python -m unittest discover -s easel/tests -v
 """
+import atexit
 import base64
 import copy
+import html
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -14,7 +17,9 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from datetime import timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ["EASEL_NO_UPDATE"] = "1"
 TMP_HOME = tempfile.mkdtemp(prefix="easel-test-home-")
 os.environ["EASEL_HOME"] = TMP_HOME
+atexit.register(shutil.rmtree, TMP_HOME, True)
 import easel  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -623,6 +629,34 @@ class Notes(unittest.TestCase):
         u3 = run_unit(b, self.root, blobs={"504": pptx, "505": docx, "506": b"bad"})
         self.assertEqual(u3.result["texts"]["edited"], ["Week 1 lecture.md"])
 
+    def test_slide_table_is_markdown_table(self):
+        """A slide table becomes one Markdown table with a header row. A slide that holds only a table gets no title."""
+        deck = self.root / "deck.pptx"
+        deck.write_bytes(make_pptx())
+        text, n_slides, n_words = easel.pptx_text(deck)
+        self.assertEqual(text[text.index("## Slide 3"):], "## Slide 3\n\n| Layer | Example |\n| --- | --- |\n| Link | Ethernet |\n")
+        self.assertEqual((n_slides, n_words), (3, 25))
+
+    def test_long_first_line_keeps_every_word(self):
+        """A first line over 80 characters gets a heading cut after a whole word, and the full line stays under it."""
+        line80 = "Select Add comment to ask a question about your mark before the end of the week."
+        line100 = "Select Add comment. Comments can only be added after you have submitted your assignment to the unit."
+        line130 = "Select Add comment. Comments can only be added after you have submitted your assignment, and your marker reads each one on Canvas."
+        self.assertEqual([len(x) for x in (line80, line100, line130)], [80, 100, 130])
+        sp = lambda t: f'<p:sp xmlns:p="{P_}" xmlns:a="{A}"><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp>'
+        slide = lambda t: f'<p:sld xmlns:p="{P_}" xmlns:a="{A}"><p:cSld><p:spTree>{sp(t)}</p:spTree></p:cSld></p:sld>'
+        ids = "".join(f'<p:sldId id="{255 + i}" r:id="rId{i}"/>' for i in (1, 2, 3))
+        rels = "".join(f'<Relationship Id="rId{i}" Target="slides/slide{i}.xml"/>' for i in (1, 2, 3))
+        deck = self.root / "long.pptx"
+        deck.write_bytes(_zip({
+            "ppt/presentation.xml": f'<p:presentation xmlns:p="{P_}" xmlns:r="{R}"><p:sldIdLst>{ids}</p:sldIdLst></p:presentation>',
+            "ppt/_rels/presentation.xml.rels": f'<Relationships xmlns="{REL}">{rels}</Relationships>',
+            **{f"ppt/slides/slide{i}.xml": slide(t) for i, t in enumerate((line80, line100, line130), 1)}}))
+        text, n_slides, n_words = easel.pptx_text(deck)
+        cut = "Select Add comment. Comments can only be added after you have submitted your…"
+        self.assertEqual(text, f"## Slide 1: {line80}\n\n## Slide 2: {cut}\n\n{line100}\n\n## Slide 3: {cut}\n\n{line130}\n")
+        self.assertEqual((n_slides, n_words), (3, sum(easel.words(x) for x in (line80, line100, line130))))
+
     def test_annotated_feedback(self):
         fb = {"results": [{"key": "7001-601", "status": "ok", "pdf": base64.b64encode(PDF).decode(),
                            "annotations": [{"id": "a1", "type": "text", "page": 0, "author": "Dr Tutor", "role": "teacher", "contents": "Cite this."},
@@ -794,6 +828,38 @@ class Protection(unittest.TestCase):
         rec = next(x for x in json.loads((T / ".easel" / "manifest.json").read_text(encoding="utf-8"))["files"] if x["id"] == "502")
         self.assertEqual(rec["updated_at"], "2026-10-01T00:00:00Z")
 
+    def test_opened_own_files_are_not_downloaded_again(self):
+        """Q21: Canvas moves updated_at when anyone opens a submission, feedback or Inbox file in its viewer.
+        Canvas cannot replace those files, so only a new size counts. Course files keep the 4.5.0 rule."""
+        b = make_bundle()
+        b["files"]["603"] = {"id": "603", "display_name": "extension form.pdf", "size": 10, "content_type": "application/pdf",
+                             "updated_at": "2026-09-02T00:00:00Z", "role": "inbox"}
+        b["inbox"][0]["messages"][0]["attachments"] = ["603"]
+        u = run_unit(b, self.root)
+        self.assertEqual({fid: u.plan.fplan[fid]["action"] for fid in ("601", "602", "603")},
+                         {"601": "download", "602": "download", "603": "download"})
+        T = self.unit_dir()
+        # the feedback step opened all three; a course file got a real new revision on the same morning
+        for fid in ("601", "602", "603", "502"):
+            b["files"][fid]["updated_at"] = "2026-10-19T08:39:02Z"
+        u = run_unit(b, self.root, blobs={"502": b"y" * 10})
+        self.assertEqual(u.plan.need(), ["502"])
+        self.assertEqual({fid: u.plan.fplan[fid]["action"] for fid in ("601", "602", "603")},
+                         {"601": "reuse", "602": "reuse", "603": "reuse"})
+        changed = [line for line in u.report.splitlines() if "file changed on Canvas" in line]
+        self.assertEqual(len(changed), 1, changed)
+        self.assertIn("Week 1 slides (final).pdf", changed[0])
+        self.assertEqual((T / "Files" / "Week 01" / "Week 1 slides (final).pdf").read_bytes(), b"y" * 10)
+        # the next run, with nothing changed, downloads nothing
+        u = run_unit(b, self.root)
+        self.assertEqual(u.plan.need(), [])
+        # a different size is still a new file, whatever its kind
+        b["files"]["601"]["size"] = len(PDF) + 1
+        u = run_unit(b, self.root, blobs={"601": PDF + b"\n"})
+        self.assertEqual(u.plan.need(), ["601"])
+        ok, bad, broken, leftovers, orphans = easel.check_links(T)
+        self.assertEqual(bad, 0, broken)
+
     def test_course_identity_needs_origin_and_id(self):
         run_unit(make_bundle(), self.root)
         T = self.unit_dir()
@@ -896,6 +962,64 @@ class FailedReads(unittest.TestCase):
         self.assertEqual(u.incomplete, [])
         self.assertEqual(u.result["written"], [])
 
+    @staticmethod
+    def with_home_page():
+        """QUT's shape: the page list is refused, and the course home page is the one page outside the modules."""
+        b = make_bundle()
+        b["extra_pages"] = [{"page_url": "homepage", "title": "Homepage", "updated_at": "2026-07-01T00:00:00Z", "front_page": True,
+                             "body_md": "Welcome to the unit. See [the template](FILE:501).", "locked": False, "lock_explanation": None}]
+        b["api_status"] = {"pages": 404, "front_page": 200}
+        return b
+
+    def test_failed_home_page_keeps_its_note(self):
+        """Q27 t11: the home page read failed during a live run, and the note of pages outside the modules was removed."""
+        run_unit(self.with_home_page(), self.root, cache=True)
+        T = self.unit_dir()
+        note = T / "1 Course Info" / "Pages not in any module.md"
+        before = note.read_bytes()
+        self.assertIn("Welcome to the unit.", before.decode("utf-8"))
+        b = self.with_home_page()
+        b["extra_pages"] = []
+        b["api_status"] = {"pages": 0, "front_page": 0}
+        u = run_unit(b, self.root)
+        self.assertEqual(note.read_bytes(), before)
+        self.assertIn("the course home page (the network failed): kept from", u.summary)
+        self.assertNotIn("the page list", u.summary)          # Canvas refused the list last time: nothing to keep
+        self.assertEqual(u.bundle["api_status"]["pages"], 404)
+        self.assertEqual(u.result.get("removed") or [], [])
+        # A page outside the modules that failed on its own keeps its last good copy too.
+        b = self.with_home_page()
+        b["extra_pages"][0] = {"page_url": "homepage", "title": "Homepage", "status": 503, "locked": True}
+        u = run_unit(b, self.root)
+        self.assertEqual(note.read_bytes(), before)
+        self.assertIn("1 item did not load today: kept from", u.summary)
+
+    def test_note_without_earlier_data_is_never_removed(self):
+        """A note whose read failed with nothing earlier to keep stays, even when today's plan has no place for it."""
+        run_unit(self.with_home_page(), self.root)          # no cache: as on a new computer
+        T = self.unit_dir()
+        note = T / "1 Course Info" / "Pages not in any module.md"
+        before = note.read_bytes()
+        b = self.with_home_page()
+        b["extra_pages"] = []
+        b["api_status"] = {"pages": 0, "front_page": 0}
+        u = run_unit(b, self.root)
+        self.assertEqual(note.read_bytes(), before)
+        self.assertIn(note.name, u.result["frozen"])
+        self.assertIn("nothing earlier to keep", u.summary)
+        m = json.loads((T / ".easel" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("1 Course Info/Pages not in any module.md", [n["path"] for n in m["notes"]])
+        # The next complete run writes it again, and a home page that Canvas no longer has removes it.
+        u = run_unit(self.with_home_page(), self.root)
+        self.assertEqual(u.incomplete, [])
+        self.assertEqual(note.read_bytes(), before)
+        b = self.with_home_page()
+        b["extra_pages"] = []
+        b["api_status"] = {"pages": 404, "front_page": 404}
+        u = run_unit(b, self.root)
+        self.assertFalse(note.exists())
+        self.assertIn(note.name, u.result["removed"])
+
     def test_failed_page_and_cut_off_list(self):
         run_unit(make_bundle(), self.root, cache=True)
         T = self.unit_dir()
@@ -997,6 +1121,198 @@ class EditedStaysEdited(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+PAGE_BASE = f"{ORIGIN}/courses/9/pages/"
+
+
+def as_full_read(b, at="2026-10-19T00:00:00Z"):
+    """The bundle the Q23 browser sends from a full read: a time for each page, the texts' links and word counts."""
+    b = copy.deepcopy(b)
+    welcome = b["modules"][0]["items"][0]
+    welcome["body_md"] = ("Hello. Slides: [slides](FILE:502). Board: [Class board](https://padlet.com/abc/board).\n\n"
+                          "[Lecture 1.mp4](%s/media_attachments_iframe/77?embedded=true&type=video)\n\nTRANSCRIPT:att:77\n\nThe end." % ORIGIN)
+    b["media"] = {"att:77": {"kind": "attachment", "id": "77", "title": "Lecture 1.mp4", "status": 200,
+                             "tracks": [{"id": 1, "kind": "subtitles", "locale": "en-GB", "content": VTT}]}}
+    b["refs"], b["stamps"], by = {}, {}, {}
+    for m in b["modules"]:
+        for it in m["items"]:
+            if it["type"] == "Page":
+                base = PAGE_BASE + it["page_url"]
+                b["stamps"]["page:" + it["page_url"]] = {"s": it["updated_at"], "b": [base]}
+                by[base] = [len(it["body_md"].split()), 0]
+    b["refs"][PAGE_BASE + "welcome"] = [{"kind": "file", "id": "502", "title": "slides"}, {"kind": "external", "id": "https://padlet.com/abc/board", "title": "Class board"},
+                                        {"kind": "media", "id": "att:77", "title": "Lecture 1.mp4"}]
+    b["coverage"] = {"words": sum(v[0] for v in by.values()), "missing": 0, "pages": [], "by": by}
+    b["check"] = {"mode": "full", "reason": "first"}
+    b["scraped_at"] = at
+    return b
+
+
+def as_changed_read(full, unchanged):
+    """What the browser sends for the same Canvas when the pages in `unchanged` kept their times: no body, no
+    links and no word count for them, and the video it did not ask about again."""
+    b = copy.deepcopy(full)
+    for m in b["modules"]:
+        for i, it in enumerate(m["items"]):
+            if it.get("page_url") in unchanged:
+                m["items"][i] = {k: it[k] for k in ("id", "type", "title", "page_url", "html_url") if k in it}
+                m["items"][i]["reused"] = True
+                b["refs"].pop(PAGE_BASE + it["page_url"], None)
+                b["coverage"]["by"].pop(PAGE_BASE + it["page_url"], None)
+    b["media"] = {k: {"reused": True, "title": v["title"]} for k, v in b["media"].items()}
+    b["coverage"]["words"] = sum(v[0] for v in b["coverage"]["by"].values())
+    b["check"] = {"mode": "changed", "reason": None}
+    return b
+
+
+def run_live(bundle, root, full=False):
+    """One unit the way the server runs it: the settings for the browser first, then the plan, then the saved data."""
+    easel.set_origin(ORIGIN)
+    u = easel.Unit(bundle["unit"], easel.find_target(Path(root), bundle["unit"]), Path(root))
+    u.full_asked = full
+    cfg = u.cfg()
+    need, keys = easel.plan_unit(u, copy.deepcopy(bundle))
+    easel.write_text(easel.bundle_path(u.code), u.bundle_json)
+    for fid in need:
+        p = u.staging / fid
+        p.write_bytes(PDF if fid == "601" else b"x" * 10)
+        u.received[fid] = p
+    easel.finalize(u)
+    return u, cfg
+
+
+def notes_of(root):
+    T = next(Path(root).glob("ABC101*"))
+    out = {p.relative_to(T).as_posix(): p.read_text(encoding="utf-8") for p in T.rglob("*.md") if ".easel" not in p.parts or p.name == "coverage.md"}
+    out["coverage.json"] = (T / ".easel" / "coverage.json").read_text(encoding="utf-8")
+    return out
+
+
+class RepeatRuns(unittest.TestCase):
+    """Q23: a repeat run reads only what changed on Canvas. The helper fills in the rest from the last run's data."""
+
+    def setUp(self):
+        self.roots = [Path(tempfile.mkdtemp(prefix="easel-q23-")) for _ in range(2)]
+        easel.bundle_path("ABC101").unlink(missing_ok=True)
+        self.now = easel.NOW
+
+    def tearDown(self):
+        easel.NOW = self.now
+        easel.bundle_path("ABC101").unlink(missing_ok=True)
+        for r in self.roots:
+            shutil.rmtree(r, ignore_errors=True)
+
+    def edited(self, a):
+        """Canvas a day later: one page edited, one new page in Week 2, a mark for Assignment 2."""
+        b = copy.deepcopy(a)
+        ov = b["modules"][2]["items"][0]
+        ov["body_md"], ov["updated_at"] = "Weights are on the Grades tab. The exam is now 40%.", "2026-10-19T05:00:00Z"
+        b["modules"][1]["items"].append({"id": 22, "type": "Page", "title": "Extra reading", "page_url": "extra-reading",
+                                         "html_url": PAGE_BASE + "extra-reading", "body_md": "Read chapter 3.", "updated_at": "2026-10-19T05:00:00Z"})
+        b["assignments"][1]["submission"] = {"id": 7002, "workflow_state": "graded", "attempt": 1, "submitted_at": "2026-10-10T00:00:00Z",
+                                             "graded_at": "2026-10-19T04:00:00Z", "posted_at": "2026-10-19T04:00:00Z", "score": 30, "grade": "30",
+                                             "files": [], "comments": []}
+        b = as_full_read(b, at="2026-10-19T06:00:00Z")
+        return b
+
+    def test_unchanged_pages_come_from_the_last_run_with_the_same_notes(self):
+        a = as_full_read(make_bundle())
+        b = self.edited(a)
+        fast = as_changed_read(b, {"welcome", "my-notes"})
+        out = []
+        for root, second in zip(self.roots, (fast, b)):
+            easel.bundle_path("ABC101").unlink(missing_ok=True)
+            u1, cfg1 = run_live(a, root)
+            self.assertEqual(cfg1.get("full"), "first")
+            u2, cfg2 = run_live(second, root)
+            out.append((u2, cfg2, notes_of(root)))
+        (uf, cfg, fast_notes), (ub, _, full_notes) = out
+        # the browser was told what it may skip: the time, the file and the video in each whole page
+        self.assertNotIn("full", cfg)
+        self.assertEqual(cfg["prev"]["page:welcome"], {"s": "2026-07-01T00:00:00Z", "f": ["502"], "m": [["att:77", "Lecture 1.mp4"]], "t": []})
+        self.assertEqual(set(cfg["prev"]), {"page:welcome", "page:my-notes", "page:overview"})
+        self.assertEqual(cfg["media_done"], ["att:77"])
+        # the same notes as a full read, and only the changed ones written
+        self.assertIn("Padlet", fast_notes["coverage.json"])
+        self.assertEqual(fast_notes, full_notes)
+        self.assertEqual(sorted(uf.result["written"]), sorted(ub.result["written"]))
+        self.assertTrue(uf.result["written"])
+        self.assertNotIn("Week 01 - Basics.md", uf.result["written"])
+        self.assertIn("Week 02 - More.md", uf.result["written"])
+        self.assertTrue(any(w.startswith("Assignment 2") for w in uf.result["written"]), uf.result["written"])
+        self.assertEqual(uf.bundle["check"]["reused"], {"page": 2, "transcript": 1})
+        self.assertEqual(uf.bundle["check"]["full_read_at"], "2026-10-19T00:00:00Z")
+        self.assertEqual(uf.bundle["coverage"]["words"], ub.bundle["coverage"]["words"])
+        self.assertIn("from the last run, unchanged on Canvas: 2 pages, 1 subtitle track", uf.report)
+        # the saved data is whole again, so the next run starts from complete texts
+        saved = json.loads(easel.bundle_path("ABC101").read_text(encoding="utf-8"))
+        self.assertEqual(saved["modules"][0]["items"][0]["body_md"], b["modules"][0]["items"][0]["body_md"])
+        self.assertNotIn("reused", json.dumps(saved["modules"]))
+        ok, bad, broken, leftovers, orphans = easel.check_links(next(self.roots[0].glob("ABC101*")))
+        self.assertEqual((bad, leftovers), (0, []), broken)
+
+    def test_when_to_read_everything(self):
+        a = as_full_read(make_bundle(), at=easel.NOW.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        u, cfg = run_live(a, self.roots[0])
+        self.assertEqual(cfg["full"], "first")                      # no earlier times
+        u, cfg = run_live(a, self.roots[0], full=True)
+        self.assertEqual(cfg["full"], "asked")                      # --full
+        u = easel.Unit("ABC101", easel.find_target(self.roots[0], "ABC101"), self.roots[0])
+        self.assertIsNone(u.full_reason())
+        self.assertIn("page:welcome", u.cfg()["prev"])
+        easel.NOW = self.now + timedelta(hours=25)            # the last full read is more than a day old
+        u = easel.Unit("ABC101", easel.find_target(self.roots[0], "ABC101"), self.roots[0])
+        self.assertEqual(u.full_reason(), "daily")
+        easel.NOW = self.now
+
+    def test_texts_that_were_not_whole_are_read_again(self):
+        a = as_full_read(make_bundle())
+        a["modules"][0]["items"][0]["kept_from"] = "18 Oct 2026"           # kept after a failed read
+        a["modules"][1]["items"][0]["locked"] = True                        # locked for the student
+        a["stamps"].pop("page:overview")                                    # no time recorded
+        run_live(a, self.roots[0])
+        u = easel.Unit("ABC101", easel.find_target(self.roots[0], "ABC101"), self.roots[0])
+        self.assertEqual(u.cfg()["prev"], {})
+
+    def test_summary_names_the_check(self):
+        a = as_full_read(make_bundle())
+        u1, _ = run_live(a, self.roots[0])
+        easel.bundle_path("ABC101").unlink()
+        run_live(a, self.roots[1])
+        u2, _ = run_live(as_changed_read(a, {"welcome", "my-notes", "overview"}), self.roots[1])
+        self.assertEqual(u2.result["written"], [])
+
+        def summary(*units):
+            class Srv:
+                pass
+            Srv.units = {f"U{i}": x for i, x in enumerate(units)}
+            Srv.viewer_expected = []
+
+            class run:
+                @staticmethod
+                def status():
+                    return {}
+            Srv.run = run
+            return easel.summary_text(Srv, 12)
+        first = summary(u2).split("\n")[0]
+        self.assertEqual(first, f"easel {easel.VERSION}: 1 of 1 unit updated in 12 s, checked by last-changed times, last full read "
+                                f"{easel.fmt_dt('2026-10-19T00:00:00Z')}.")
+        self.assertTrue(summary(u1).split("\n")[0].endswith("updated in 12 s, full read."))
+        u2.code = "XYZ202"                                           # two units, one read in full
+        mixed = summary(u1, u2).split("\n")
+        self.assertTrue(mixed[0].endswith("updated in 12 s."))
+        self.assertTrue(mixed[1].endswith("; full read."), mixed[1])
+        self.assertIn("; checked by last-changed times, last full read", mixed[3])
+
+    def test_failed_change_check_reads_everything(self):
+        a = as_full_read(make_bundle())
+        a["check"] = {"mode": "full", "reason": "no change times"}
+        a["stamps"] = {}
+        u, _ = run_live(a, self.roots[0])
+        self.assertIn("check: full read (Canvas gave no change times)", u.report)
+        u = easel.Unit("ABC101", easel.find_target(self.roots[0], "ABC101"), self.roots[0])
+        self.assertEqual(u.full_reason(), "first")                   # no times to compare with next time either
+
+
 class Server(unittest.TestCase):
     """The helper's HTTP flow, as the browser script drives it."""
 
@@ -1042,8 +1358,433 @@ class Server(unittest.TestCase):
             shutil.rmtree(root, ignore_errors=True)
 
 
+def serve_once(home, root, bundle, blobs=None):
+    """One unit through the helper's HTTP flow, as the browser script drives it. Returns the browser settings, the
+    summary that wait prints, and the helper's reply code to each file."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    run_id = "srv-" + os.urandom(3).hex()
+    env = dict(os.environ, EASEL_HOME=str(home), EASEL_NO_UPDATE="1")
+    proc = subprocess.Popen([sys.executable, str(SCRIPTS / "easel.py"), "_serve", "ABC101", "--root", str(root), "--port", str(port),
+                             "--canvas", ORIGIN, "--run", run_id], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+
+        def post(path, data, ctype="application/json"):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST", headers={"Origin": ORIGIN, "Content-Type": ctype})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        js = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/scrape.js?run={run_id}", headers={"Origin": ORIGIN})).read().decode()
+        cfg = json.loads(js.split("const CFG = ", 1)[1].split(";\n", 1)[0])["units"][0]
+        plan = json.loads(post(f"/bundle?unit=ABC101&run={run_id}", json.dumps(bundle).encode())[1])
+        codes = {}
+        for fid in plan["need"]:
+            data = (blobs or {}).get(fid) or (PDF if fid == "601" else b"x" * 10)
+            codes[fid] = post(f"/file?unit=ABC101&id={fid}&run={run_id}", data, "application/octet-stream")[0]
+        post(f"/done?unit=ABC101&run={run_id}", b"{}")
+        post(f"/all_done?run={run_id}", json.dumps({"lines": [], "viewer": []}).encode())
+        out = subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), "wait", "--run", run_id, "--max", "60"], env=env,
+                             capture_output=True, text=True, encoding="utf-8", timeout=90).stdout
+        return cfg, out, codes
+    finally:
+        proc.wait(timeout=30) if proc.poll() is None else None
+
+
+class RepeatThroughServer(unittest.TestCase):
+    """Q23 and Q12 through the helper's HTTP flow: the browser is told what it may skip, and a failed read in a live
+    run keeps the last good data, because the helper saves the data after it has filled in what was kept."""
+
+    def serve(self, home, root, bundle):
+        cfg, out, _ = serve_once(home, root, bundle)
+        return cfg, out
+
+    def test_skip_then_failed_read_keeps_the_last_good_data(self):
+        home, root = Path(tempfile.mkdtemp(prefix="easel-q23-home-")), Path(tempfile.mkdtemp(prefix="easel-q23-srv-"))
+        try:
+            a = as_full_read(make_bundle())
+            cfg, out = self.serve(home, root, a)
+            self.assertEqual(cfg["full"], "first")
+            self.assertIn("1 of 1 unit updated", out)
+            self.assertIn("full read.", out.splitlines()[0])
+            b = as_changed_read(a, {"welcome", "my-notes", "overview"})
+            for x in b["assignments"]:
+                x["submission"] = None                    # Canvas did not answer the submissions read
+            b["api_status"] = {"submissions": 503}
+            b["feedback_candidates"] = []
+            for fid in ("601", "602"):
+                del b["files"][fid]
+            cfg, out = self.serve(home, root, b)
+            self.assertEqual(sorted(cfg["prev"]), ["page:my-notes", "page:overview", "page:welcome"])
+            self.assertIn("checked by last-changed times, last full read", out.splitlines()[0])
+            self.assertIn("your submissions and marks (HTTP 503): kept from", out)
+            T = next(root.glob("ABC101*"))
+            a1 = next((T / "2 Assessments").glob("Assignment 1*.md")).read_text(encoding="utf-8")
+            self.assertIn("Marked: **15 / 20**", a1)
+            self.assertIn("Hello. Slides:", (T / "3 Weeks" / "Week 01 - Basics.md").read_text(encoding="utf-8"))
+            saved = json.loads((home / "bundles" / "canvas.example.edu" / "ABC101.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["assignments"][0]["submission"]["score"], 15)
+            self.assertEqual(saved["modules"][0]["items"][0]["body_md"], a["modules"][0]["items"][0]["body_md"])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class TwoRuns(unittest.TestCase):
+    """Q22: two helpers started in turn on one computer. Each wait reports the run it names."""
+
+    def test_each_wait_reports_its_own_run(self):
+        home = Path(tempfile.mkdtemp(prefix="easel-q22-home-"))
+        roots = [Path(tempfile.mkdtemp(prefix="easel-q22-")) for _ in range(2)]
+        env = dict(os.environ, EASEL_HOME=str(home), EASEL_NO_UPDATE="1")
+        helper = [sys.executable, str(SCRIPTS / "easel.py")]
+        other = make_bundle()
+        other.update(unit="XYZ202", course=dict(other["course"], id=10, name="XYZ202_26se2 Other Unit", course_code="XYZ202_26se2"))
+        runs = []
+        folders = staging_folders()
+        try:
+            for code, root, bundle in (("ABC101", roots[0], make_bundle()), ("XYZ202", roots[1], other)):
+                out = subprocess.run(helper + ["start", code, "--root", str(root), "--canvas", ORIGIN, "--no-update"], env=env,
+                                     capture_output=True, text=True, encoding="utf-8", timeout=60).stdout
+                run_id = next(line[5:] for line in out.splitlines() if line.startswith("RUN: "))
+                self.assertTrue(out.rstrip().splitlines()[-1].startswith("LOADER: "), out)
+                port = int(out.split("const P=")[1].split(",")[0])
+                runs.append((code, run_id, port, bundle))
+            self.assertNotEqual(runs[0][1], runs[1][1])
+            self.assertEqual((home / "last").read_text(encoding="utf-8").strip(), runs[1][1])
+            for code, run_id, port, bundle in runs:
+                def post(path, data, ctype="application/json"):
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST",
+                                                 headers={"Origin": ORIGIN, "Content-Type": ctype})
+                    return urllib.request.urlopen(req, timeout=30).read()
+                plan = json.loads(post(f"/bundle?unit={code}&run={run_id}", json.dumps(bundle).encode()))
+                for fid in plan["need"]:
+                    post(f"/file?unit={code}&id={fid}&run={run_id}", PDF if fid == "601" else b"x" * 10, "application/octet-stream")
+                post(f"/done?unit={code}&run={run_id}", b"{}")
+                post(f"/all_done?run={run_id}", json.dumps({"lines": [], "viewer": []}).encode())
+
+            def wait(*extra):
+                return subprocess.run(helper + ["wait", "--max", "60", *extra], env=env, capture_output=True, text=True,
+                                      encoding="utf-8", timeout=90).stdout
+            first, second = wait("--run", runs[0][1]), wait("--run", runs[1][1])
+            self.assertIn("1 of 1 unit updated", first, first)
+            self.assertIn("ABC101", first)
+            self.assertNotIn("XYZ202", first)
+            self.assertIn(str(roots[0].resolve()), first)
+            self.assertIn("XYZ202", second)
+            self.assertNotIn("ABC101", second)
+            self.assertIn(str(roots[1].resolve()), second)
+            self.assertEqual(wait(), second)                       # no id: the last run started
+            self.assertTrue(wait("--run", "20000101-000000-0000").startswith("NO_RUN"))
+            self.assertEqual(staging_folders() - folders, set())   # Q24: start and the runs leave no temporary folder
+        finally:
+            for status in (home / "runs").glob("*/status.json"):     # a helper that has not finished stops now, not 30 minutes later
+                try:
+                    st = json.loads(status.read_text(encoding="utf-8"))
+                    if st.get("state") != "finished":
+                        os.kill(st["pid"], signal.SIGTERM)
+                except (OSError, ValueError, KeyError):
+                    pass
+            for d in roots + [home]:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- Q24
+DASHBOARD = b'<!DOCTYPE html>\n<html dir="ltr" lang="en-GB">\n<head><title>Dashboard</title></head>\n<body>' + b"Dashboard " * 4000 + b"</body></html>\n"
+UNLOCK = (easel.NOW + timedelta(days=4)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def with_exam(locked, size=10, updated="2026-10-18T08:21:32Z"):
+    """make_bundle() with a Practice Exam module that holds one PDF. Canvas locks the PDF until the module opens."""
+    b = make_bundle()
+    b["modules"].append({"id": 4, "name": "Practice Exam", "position": 4, "unlock_at": UNLOCK, "state": "locked" if locked else "unlocked", "items": [
+        {"id": 41, "type": "File", "title": "Practice exam.pdf", "content_id": 504, "html_url": f"{ORIGIN}/courses/9/modules/items/41", "file_id": "504"}]})
+    meta = {"id": "504", "display_name": "Practice exam.pdf", "filename": "Practice-exam.pdf", "size": size, "content_type": "application/pdf",
+            "updated_at": updated, "locked": locked}
+    if locked:
+        meta.update(lock_explanation="This file is locked until 23 Oct at 17:00.", unlock_at=UNLOCK)
+    b["files"]["504"] = meta
+    return b
+
+
+class LockedFiles(unittest.TestCase):
+    """Q24: Canvas sends no download link for a locked file. easel links it to Canvas and downloads it once it unlocks."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q24-"))
+        p = easel.bundle_path("ABC101")
+        if p.exists():
+            p.unlink()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def unit_dir(self):
+        return next(self.root.glob("ABC101*"))
+
+    def exam_note(self):
+        return next((self.unit_dir() / "2 Assessments").glob("*Practice Exam.md")).read_text(encoding="utf-8")
+
+    def rows(self):
+        rows = json.loads((self.unit_dir() / ".easel" / "coverage.json").read_text(encoding="utf-8"))["rows"]
+        return {(r["kind"], r["title"]): r for r in rows}
+
+    def records(self):
+        m = json.loads((self.unit_dir() / ".easel" / "manifest.json").read_text(encoding="utf-8"))
+        return {f["id"]: f for f in m["files"]}
+
+    def test_locked_file_is_a_canvas_link_until_it_unlocks(self):
+        u = run_unit(with_exam(True), self.root)
+        self.assertEqual(u.plan.fplan["504"]["action"], "locked")
+        self.assertNotIn("504", u.plan.need())
+        self.assertIn(f"[Practice exam.pdf]({ORIGIN}/courses/9/files/504) (locked on Canvas until {easel.fmt_day(UNLOCK)})", self.exam_note())
+        self.assertEqual(list((self.unit_dir() / "Files").rglob("Practice exam*")), [])
+        row = self.rows()[("file", "Practice exam.pdf")]
+        self.assertEqual((row["outcome"], row["detail"]), ("refused", f"locked on Canvas until {easel.fmt_day(UNLOCK)}"))
+        self.assertNotIn("504", self.records())
+        self.assertNotIn("INCOMPLETE", u.summary)
+        self.assertIn("locked on Canvas: Practice exam.pdf", u.report)
+        u = run_unit(with_exam(False), self.root)                  # the module opens
+        self.assertIn("504", u.received)
+        self.assertIn("[Practice exam.pdf](../Files/02%20Practice%20Exam/Practice%20exam.pdf)", self.exam_note())
+        self.assertEqual(self.rows()[("file", "Practice exam.pdf")]["outcome"], "file")
+
+    def test_lock_text_without_a_future_unlock_time(self):
+        self.assertEqual(easel.lock_text({"lock_explanation": "This file is part of the module <b>Week 9</b> and hasn't been unlocked yet."}),
+                         "locked on Canvas: This file is part of the module Week 9 and hasn't been unlocked yet")
+        self.assertEqual(easel.lock_text({"unlock_at": "2020-01-01T00:00:00Z"}), "locked on Canvas")
+
+    def test_copy_saved_before_the_lock_stays_linked(self):
+        run_unit(with_exam(False), self.root)
+        u = run_unit(with_exam(True, updated="2026-10-20T00:00:00Z"), self.root)    # locked, and Canvas holds a newer version
+        self.assertEqual(u.plan.fplan["504"]["action"], "locked")
+        note = self.exam_note()
+        self.assertIn("[Practice exam.pdf](../Files/02%20Practice%20Exam/Practice%20exam.pdf)", note)
+        self.assertNotIn("locked on Canvas", note)
+        self.assertEqual(self.records()["504"]["updated_at"], "2026-10-18T08:21:32Z")    # so the next run asks again
+        u = run_unit(with_exam(False, updated="2026-10-20T00:00:00Z"), self.root)
+        self.assertIn("504", u.received)
+        self.assertTrue(u.plan.fplan["504"].get("replace"))
+
+    def test_web_page_saved_by_an_earlier_version_is_removed(self):
+        run_unit(with_exam(False, size=116717), self.root, blobs={"504": DASHBOARD})    # what 4.5.0 saved for a locked file
+        f = self.unit_dir() / "Files" / "02 Practice Exam" / "Practice exam.pdf"
+        self.assertEqual(f.read_bytes(), DASHBOARD)
+        u = run_unit(with_exam(True, size=116717), self.root)
+        self.assertFalse(f.exists())
+        self.assertFalse(f.parent.exists())                                              # its folder held nothing else
+        self.assertIn(f"({ORIGIN}/courses/9/files/504) (locked on Canvas until", self.exam_note())
+        self.assertIn("removed copies of a Canvas web page that an earlier run saved in place of a file: Files/02 Practice Exam/Practice exam.pdf", u.report)
+        self.assertNotIn("504", self.records())
+        self.assertEqual(easel.check_links(self.unit_dir())[1], 0)
+        real = b"%PDF-1.4\n" + b"x" * (116717 - 9)
+        u = run_unit(with_exam(False, size=116717), self.root, blobs={"504": real})     # it unlocks: the real file, same name
+        self.assertEqual(f.read_bytes(), real)
+        self.assertEqual(self.records()["504"]["path"], "Files/02 Practice Exam/Practice exam.pdf")
+
+    def test_web_page_is_replaced_when_the_file_is_open(self):
+        run_unit(with_exam(False, size=116717), self.root, blobs={"504": DASHBOARD})
+        f = self.unit_dir() / "Files" / "02 Practice Exam" / "Practice exam.pdf"
+        real = b"%PDF-1.4\n" + b"x" * (116717 - 9)
+        u = run_unit(with_exam(False, size=116717), self.root, blobs={"504": real})
+        self.assertIn("504", u.received)
+        self.assertEqual(f.read_bytes(), real)
+        self.assertEqual(list(f.parent.glob("Practice exam-504*")), [])
+
+    def test_web_page_the_student_changed_stays(self):
+        run_unit(with_exam(False, size=116717), self.root, blobs={"504": DASHBOARD})
+        f = self.unit_dir() / "Files" / "02 Practice Exam" / "Practice exam.pdf"
+        f.write_bytes(DASHBOARD + b"<!-- mine -->")
+        run_unit(with_exam(True, size=116717), self.root)
+        self.assertEqual(f.read_bytes(), DASHBOARD + b"<!-- mine -->")
+
+    def test_web_page_in_place_of_a_download(self):
+        home, root = Path(tempfile.mkdtemp(prefix="easel-q24-home-")), Path(tempfile.mkdtemp(prefix="easel-q24-srv-"))
+        try:
+            # a new file: nothing earlier to keep, so the note links Canvas
+            _, out, codes = serve_once(home, root, with_exam(False, size=116717), blobs={"504": DASHBOARD})
+            self.assertEqual(codes["504"], 422)
+            self.assertIn("INCOMPLETE", out)
+            self.assertIn("1 file did not download (Canvas sent a web page in place of the file): 1 linked to Canvas", out)
+            self.assertIn("the update is incomplete, run easel again later", out)
+            T = next(root.glob("ABC101*"))
+            f = T / "Files" / "02 Practice Exam" / "Practice exam.pdf"
+            self.assertFalse(f.exists())
+            note = next((T / "2 Assessments").glob("*Practice Exam.md")).read_text(encoding="utf-8")
+            self.assertIn(f"[Practice exam.pdf]({ORIGIN}/courses/9/files/504)", note)
+            rows = {(r["kind"], r["title"]): r for r in json.loads((T / ".easel" / "coverage.json").read_text(encoding="utf-8"))["rows"]}
+            self.assertEqual(rows[("file", "Practice exam.pdf")]["detail"], "download failed: Canvas sent a web page in place of the file")
+            # the real file arrives, then Canvas changes it and sends a web page for the new version: the last good copy stays
+            real = b"%PDF-1.4\n" + b"x" * (116717 - 9)
+            _, out, codes = serve_once(home, root, with_exam(False, size=116717), blobs={"504": real})
+            self.assertEqual(codes["504"], 200)
+            self.assertNotIn("INCOMPLETE", out)
+            _, out, codes = serve_once(home, root, with_exam(False, size=116717, updated="2026-10-20T00:00:00Z"), blobs={"504": DASHBOARD})
+            self.assertEqual(codes["504"], 422)
+            self.assertIn("1 file did not download (Canvas sent a web page in place of the file): 1 last good copy kept", out)
+            self.assertEqual(f.read_bytes(), real)
+            note = next((T / "2 Assessments").glob("*Practice Exam.md")).read_text(encoding="utf-8")
+            self.assertIn("[Practice exam.pdf](../Files/02%20Practice%20Exam/Practice%20exam.pdf)", note)
+            m = json.loads((T / ".easel" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(next(x for x in m["files"] if x["id"] == "504")["updated_at"], "2026-10-18T08:21:32Z")
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_refused_download_is_not_incomplete(self):
+        easel.set_origin(ORIGIN)
+        u = easel.Unit("ABC101", None, self.root)
+        easel.plan_unit(u, with_exam(False))
+        u.failed["504"] = "403"
+        easel.finalize(u)
+        self.assertNotIn("INCOMPLETE", u.summary)
+        self.assertEqual(self.rows()[("file", "Practice exam.pdf")]["detail"], "download failed: HTTP 403")
+
+
+def with_announcement(b):
+    """An announcement with a linked file, an attachment, a Canvas video and a Padlet link."""
+    url = f"{ORIGIN}/courses/9/discussion_topics/900"
+    b["announcements"][0].update({"message_md": f"Read [the brief](FILE:504) and watch [Lecture]({ORIGIN}/media_objects_iframe/m-1)\n\n"
+                                                "TRANSCRIPT:obj:m-1\n\nand post on [Padlet](https://padlet.com/x).", "attachments": ["505"]})
+    for fid, name in (("504", "brief.pdf"), ("505", "notes.pdf")):
+        b["files"][fid] = {"id": fid, "display_name": name, "size": 10, "content_type": "application/pdf", "updated_at": "2026-07-01T00:00:00Z"}
+    b["media"]["obj:m-1"] = {"kind": "object", "id": "m-1", "title": "Lecture", "status": 200, "tracks": [{"id": 1, "kind": "subtitles", "locale": "en", "content": VTT}]}
+    b["refs"][url] = [{"kind": "file", "id": "504", "title": "the brief"}, {"kind": "media", "id": "obj:m-1", "title": "Lecture"},
+                      {"kind": "external", "id": "https://padlet.com/x", "title": "Padlet"}]
+    b["coverage"]["by"][url] = [12, 0]
+    syllabus = f"{ORIGIN}/courses/9/assignments/syllabus"
+    b["syllabus_md"] = "Classes run on [Zoom](https://zoom.us/j/1)."
+    b["refs"][syllabus] = [{"kind": "external", "id": "https://zoom.us/j/1", "title": "Zoom"}]
+    b["coverage"]["by"][syllabus] = [4, 0]
+    return b
+
+
+class KeptNotes(unittest.TestCase):
+    """Q24: a note kept from the last good data after a failed read keeps its local files, transcripts and coverage rows."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q24k-"))
+        p = easel.bundle_path("ABC101")
+        if p.exists():
+            p.unlink()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @staticmethod
+    def failed(a):
+        """The same Canvas when the module list and the announcements do not answer: the browser read none of their
+        texts, so it has no details for their files, videos and links."""
+        b = copy.deepcopy(a)
+        b["modules"], b["announcements"], b["syllabus_md"] = [], [], ""
+        b["api_status"] = {"modules": 0, "announcements": 0, "course": 0}
+        for fid in ("502", "503", "504", "505"):
+            del b["files"][fid]
+        b["media"], b["refs"], b["stamps"] = {}, {}, {}
+        b["coverage"]["by"] = {}
+        return b
+
+    def test_failed_lists_keep_links_transcripts_and_coverage(self):
+        a = with_announcement(as_full_read(make_bundle()))
+        run_live(a, self.root, full=True)
+        T = next(self.root.glob("ABC101*"))
+        before = notes_of(self.root)
+        rows = lambda: [r for r in json.loads((T / ".easel" / "coverage.json").read_text(encoding="utf-8"))["rows"] if r["found_in"] != "whole unit"]
+        rows_before = rows()
+        self.assertIn("[the brief](../Files/Announcements/brief.pdf)", before["1 Course Info/Announcements.md"])
+        self.assertIn("Classes run on [Zoom](https://zoom.us/j/1).", before["1 Course Info/00 Course Info.md"])
+        for n in range(2):                                    # twice: the second run starts from the first run's kept data
+            u, _ = run_live(self.failed(a), self.root)
+            self.assertIn("the module list (the network failed): kept from", u.summary)
+            self.assertIn("the course details (the network failed): kept from", u.summary)
+            after = notes_of(self.root)
+            for k, text in before.items():
+                if k not in ("coverage.json", "INDEX.md", ".easel/coverage.md"):
+                    self.assertEqual(after.get(k), text, f"run {n + 2}: {k}")
+            self.assertEqual(rows(), rows_before)
+            self.assertEqual(u.result["written"], [])
+
+
+def staging_folders():
+    return {d.name for d in Path(tempfile.gettempdir()).iterdir() if easel.STAGING_RE.match(d.name)}
+
+
+class TempFolders(unittest.TestCase):
+    """Q24: a run makes a temporary folder only for files that arrive and removes it, and start clears old empty ones."""
+
+    def test_folder_only_while_files_arrive(self):
+        root = Path(tempfile.mkdtemp(prefix="easel-q24t-"))
+        try:
+            before = staging_folders()
+            easel.set_origin(ORIGIN)
+            easel.Unit("ABC101", None, root)
+            self.assertEqual(staging_folders() - before, set())
+            u = run_unit(make_bundle(), root)
+            self.assertTrue(u.received)
+            self.assertEqual(staging_folders() - before, set())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_files_that_arrive_together_share_one_folder(self):
+        """Q28: three downloads arrive at once. Before the fix, each could make a folder, and the extra ones stayed behind."""
+        from unittest import mock
+        root = Path(tempfile.mkdtemp(prefix="easel-q28t-"))
+        real = tempfile.mkdtemp
+
+        def slow(*a, **k):
+            time.sleep(0.05)
+            return real(*a, **k)
+        try:
+            before = staging_folders()
+            u = easel.Unit("ABC101", None, root)
+            gate = threading.Barrier(3)
+            got = []
+
+            def arrive():
+                gate.wait()
+                got.append(u.staging)
+            with mock.patch.object(easel.tempfile, "mkdtemp", side_effect=slow):
+                threads = [threading.Thread(target=arrive) for _ in range(3)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(len(set(got)), 1)
+            self.assertEqual(len(staging_folders() - before), 1)
+            u.drop_staging()
+            self.assertEqual(staging_folders() - before, set())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_old_empty_folders_are_removed(self):
+        tmp, tag = Path(tempfile.gettempdir()), os.urandom(3).hex()
+        old_empty, old_full, new_empty = (tmp / f"easel-ABC101-{k}{tag}" for k in ("aa", "bb", "cc"))
+        other = tmp / f"easel-q24-other-{tag}"
+        day_ago = time.time() - 2 * 86400
+        try:
+            for d in (old_empty, old_full, new_empty, other):
+                d.mkdir()
+            (old_full / "601").write_bytes(b"x")
+            for d in (old_empty, old_full, other):
+                os.utime(d, (day_ago, day_ago))
+            easel.clear_old_staging()
+            self.assertFalse(old_empty.exists())
+            self.assertTrue(old_full.exists() and new_empty.exists() and other.exists())
+        finally:
+            for d in (old_empty, old_full, new_empty, other):
+                shutil.rmtree(d, ignore_errors=True)
+
+
 class BrowserScripts(unittest.TestCase):
-    """scrape.js and viewer.js against fake Canvas replies, under Node with jsdom (easel/tests/browser)."""
+    """scrape.js, viewer.js and the bookmark against fake Canvas replies, under Node with jsdom (easel/tests/browser)."""
 
     def test_scripts_under_jsdom(self):
         here = ROOT / "tests" / "browser"
@@ -1052,7 +1793,8 @@ class BrowserScripts(unittest.TestCase):
             self.skipTest("node is not installed; run: cd easel/tests/browser && npm install && npm test")
         if not (here / "node_modules" / "jsdom").is_dir():
             self.skipTest("jsdom is not installed; run: cd easel/tests/browser && npm install && npm test")
-        r = subprocess.run([node, "test_scripts.mjs"], cwd=str(here), capture_output=True, text=True, encoding="utf-8", timeout=120)
+        r = subprocess.run([node, "test_scripts.mjs"], cwd=str(here), capture_output=True, text=True, encoding="utf-8", timeout=120,
+                           env=dict(os.environ, PYTHON=sys.executable))      # the bookmark tests ask the helper for the bookmark
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("browser-script tests passed", r.stdout)
 
@@ -1179,6 +1921,736 @@ class Updates(unittest.TestCase):
         self.assertIn("is up to date", self.run_update(first, self.base, **env))
         # A copy outside those two folders updates only itself.
         self.assertNotIn("~/.agents", self.run_update(self.kit, self.base, **env))
+
+
+# ---------------------------------------------------------------- Q27
+class FakeCanvas:
+    """A local site that answers like Canvas for the sign-in check: signed in, or sent to its sign-in page."""
+
+    def __init__(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.signed_in = True
+        site = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/api/v1/users/self"):
+                    self.send_response(200 if site.signed_in else 401)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif self.path == "/" and not site.signed_in:
+                    self.send_response(302)
+                    self.send_header("Location", "/login/canvas")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body>Dashboard</body></html>")
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.origin = "http://127.0.0.1:%d" % self.httpd.server_port
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class SavedSignIn(unittest.TestCase):
+    """Q27: `run` does the whole update in easel's own Chrome. These cases need no Canvas account."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="easel-q27-home-"))
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q27-notes-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def helper(self, *args, chrome=None, **env_extra):
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV}
+        env.update(EASEL_HOME=str(self.home), EASEL_NO_UPDATE="1", EASEL_CHROME=chrome or sys.executable, **env_extra)
+        return subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), *args], env=env, capture_output=True, text=True,
+                              encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.root))
+
+    def test_user_agent_names_a_visible_chrome(self):
+        self.assertEqual(easel.user_agent("155.0.8059.84", "darwin"),
+                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
+        self.assertIn("(Windows NT 10.0; Win64; x64)", easel.user_agent("155.0.1.2", "win32"))
+        self.assertIn("(X11; Linux x86_64)", easel.user_agent("155.0.1.2", "linux"))
+        self.assertIsNone(easel.user_agent(""))
+
+    def test_linux_keyring(self):
+        from unittest import mock
+        found = 'method return\n   array [\n      string "org.freedesktop.DBus"\n      string "org.freedesktop.secrets"\n   ]\n'
+        kde = "(['org.freedesktop.DBus', 'org.kde.kwalletd6'],)\n"
+        none = 'method return\n   array [\n      string "org.freedesktop.DBus"\n   ]\n'
+        for out, want in ((found, "gnome-libsecret"), (kde, "kwallet6"), (none, None), ("", None)):
+            with mock.patch.object(easel.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, "")):
+                self.assertEqual(easel.linux_password_store(), want, out)
+        with mock.patch.object(easel.subprocess, "run", side_effect=FileNotFoundError("dbus-send")):
+            self.assertIsNone(easel.linux_password_store())
+
+    def test_agent_or_terminal(self):
+        import types
+        from unittest import mock
+        for name in ("CLAUDECODE", "ANTIGRAVITY_AGENT"):
+            with mock.patch.dict(os.environ, {name: "1", "EASEL_TERMINAL": "1"}):
+                self.assertFalse(easel.interactive(types.SimpleNamespace(agent=False)), name)
+        self.assertFalse(easel.interactive(types.SimpleNamespace(agent=True)))
+
+    def test_terminal_asks_for_the_site_and_folder(self):
+        import types
+        from unittest import mock
+        args = types.SimpleNamespace(units=["ABC101"], root=None, canvas=None, target=None)
+        old = Path.cwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.dict(os.environ, {"EASEL_HOME": str(self.home)}), mock.patch.object(easel, "STATE", self.home), \
+                    mock.patch("builtins.input", side_effect=["", "canvas.example.edu"]) as asked:
+                root, units = easel.setup_run(args, ask=True)
+            self.assertEqual(asked.call_count, 2)
+            self.assertIn("Notes folder", asked.call_args_list[0][0][0])
+            self.assertEqual(root, self.root.resolve())
+            self.assertEqual(easel.ORIGIN, ORIGIN)
+            cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual((cfg["canvas"], cfg["root"]), (ORIGIN, str(self.root.resolve())))
+        finally:
+            os.chdir(old)
+
+    def test_the_home_folder_is_never_searched(self):
+        """Q34: a search of the home folder reaches folders that macOS protects, and easel waits on a permission box."""
+        import io
+        import types
+        from unittest import mock
+        args = types.SimpleNamespace(units=["ABC101"], root=None, canvas=ORIGIN, target=None)
+        old = Path.cwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.dict(os.environ, {"EASEL_HOME": str(self.home)}), mock.patch.object(easel, "STATE", self.home), \
+                    mock.patch.object(easel.Path, "home", return_value=self.root), \
+                    mock.patch.object(easel, "find_target", wraps=easel.find_target) as search:
+                with self.assertRaises(SystemExit), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    easel.setup_run(args, ask=False)
+                self.assertTrue(out.getvalue().startswith("ROOT_NEEDED"), out.getvalue())
+                self.assertFalse(any(c.args[0] == self.root.resolve() for c in search.call_args_list))
+                notes = self.root / "notes"
+                notes.mkdir()
+                easel.save_config({"canvas": ORIGIN, "root": str(notes)})
+                root, units = easel.setup_run(args, ask=False)
+                self.assertEqual(root, notes)
+                self.assertFalse(any(c.args[0] == self.root.resolve() for c in search.call_args_list))
+        finally:
+            os.chdir(old)
+
+    def test_agent_gets_needed_lines_and_no_window(self):
+        if sys.platform.startswith("linux") and easel.linux_password_store() is None:
+            r = self.helper("run", "ABC101")
+            self.assertTrue(r.stdout.startswith("NO_KEYRING"), r.stdout)
+            self.assertIn("Nothing was read", r.stdout)
+            self.assertEqual(r.returncode, 2)
+            return
+        r = self.helper("run", "ABC101", CLAUDECODE="1")
+        self.assertTrue(r.stdout.startswith("CANVAS_NEEDED"), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+        # No sign-in yet: the agent is told, nothing is read and no Chrome starts (EASEL_CHROME is Python here).
+        r = self.helper("run", "ABC101", "--canvas", ORIGIN, "--agent")
+        self.assertIn("SIGNIN_NEEDED", r.stdout, r.stdout + r.stderr)
+        self.assertIn(" signin", r.stdout)
+        self.assertEqual(r.returncode, 3)
+        self.assertFalse((self.home / "chrome").exists())
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_no_chrome(self):
+        r = self.helper("run", "ABC101", "--canvas", ORIGIN, chrome=str(self.home / "no-chrome"))
+        self.assertTrue(r.stdout.startswith("CHROME_NEEDED"), r.stdout + r.stderr)
+        self.assertIn("Nothing was read", r.stdout)
+        self.assertEqual(r.returncode, 2)
+
+    def test_second_run_is_refused(self):
+        from unittest import mock
+        if sys.platform.startswith("linux") and easel.linux_password_store() is None:
+            self.skipTest("no desktop keyring: run stops before the lock")
+        with mock.patch.object(easel, "STATE", self.home):
+            lock = easel.RunLock()
+            self.assertTrue(lock.take())
+            try:
+                r = self.helper("run", "ABC101", "--canvas", ORIGIN, "--agent")
+                self.assertTrue(r.stdout.startswith("BUSY"), r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 2)
+                self.assertTrue(self.helper("signin", "--canvas", ORIGIN, "--agent").stdout.startswith("BUSY"))
+            finally:
+                lock.release()
+            again = easel.RunLock()
+            self.assertTrue(again.take())
+            again.release()
+
+    def test_cancel_keeps_notes_and_says_why(self):
+        """A run stopped before a unit wrote its notes says so, and leaves that unit's notes as they were."""
+        import types
+        from unittest import mock
+        run_unit(make_bundle(), self.root)
+        T = next(self.root.glob("ABC101*"))
+        before = {p: p.read_bytes() for p in T.rglob("*") if p.is_file() and ".easel" not in p.parts}
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        run_id = "q27-" + os.urandom(3).hex()
+        args = types.SimpleNamespace(units=["ABC101"], root=str(self.root), target=None, port=port, canvas=ORIGIN, media=False, tidy=False,
+                                     no_feedback=False, refresh_feedback=False, reset_edited=False, full=False, run=run_id)
+        stop, box = threading.Event(), {}
+        stop.reason = "you cancelled the run"
+        folders = staging_folders()
+        with mock.patch.object(easel, "STATE", self.home):
+            t = threading.Thread(target=easel.serve_in_thread, args=(args, box, stop, [self.home]), daemon=True)
+            t.start()
+            for _ in range(100):
+                if "srv" in box:
+                    break
+                time.sleep(0.05)
+
+            def post(path, data, ctype="application/json"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method="POST", headers={"Origin": ORIGIN, "Content-Type": ctype})
+                return urllib.request.urlopen(req, timeout=30).read()
+            b = make_bundle()
+            b["assignments"][0]["submission"]["score"] = 18          # a change that the cancel must not write
+            plan = json.loads(post(f"/bundle?unit=ABC101&run={run_id}", json.dumps(b).encode()))
+            for fid in plan["need"][:1]:
+                post(f"/file?unit=ABC101&id={fid}&run={run_id}", b"x" * 10, "application/octet-stream")
+            stop.set()
+            t.join(timeout=60)
+            self.assertFalse(t.is_alive())
+            summary = easel.Run(run_id).status()["summary"]
+        self.assertIn("0 of 1 unit updated", summary)
+        self.assertIn("- ABC101: not updated: you cancelled the run.", summary)
+        self.assertNotIn("FAILED", summary)
+        after = {p: p.read_bytes() for p in T.rglob("*") if p.is_file() and ".easel" not in p.parts}
+        self.assertEqual(after, before)
+        self.assertEqual(staging_folders() - folders, set())
+        self.assertNotIn("error", box)
+
+    def test_hidden_chrome(self):
+        """Chrome over the pipe: the sign-in check, the user agent, and no Chrome left after a close or a crash."""
+        exe = easel.find_chrome()
+        if not exe:
+            self.skipTest("Google Chrome is not installed")
+        site = FakeCanvas()
+        profile = self.home / "chrome"
+        easel.set_origin(site.origin)
+        try:
+            easel.make_profile(profile)
+            chrome = easel.Chrome(exe, profile)
+            try:
+                tab = easel.Tab(chrome)
+                self.assertEqual(easel.canvas_state(tab), "in")
+                ua = tab.js("navigator.userAgent")
+                self.assertNotIn("Headless", ua)
+                site.signed_in = False
+                self.assertEqual(easel.canvas_state(tab), "out")
+                easel.grant_helper(chrome)
+                tab.tidy()
+            finally:
+                chrome.close()
+            self.assertIsNotNone(chrome.proc.poll())
+            # A program that ends without closing Chrome leaves no Chrome: Chrome stops when its pipe closes.
+            code = ("import sys, time; sys.path.insert(0, %r); import easel; from pathlib import Path; "
+                    "c = easel.Chrome(Path(%r), Path(%r)); easel.Tab(c); print(c.proc.pid, flush=True); time.sleep(120)"
+                    % (str(SCRIPTS), str(exe), str(profile)))
+            p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=dict(os.environ, EASEL_HOME=str(self.home)))
+            pid = int(p.stdout.readline())
+            p.kill()
+            p.wait(timeout=30)
+            p.stdout.close()
+            gone = False
+            for _ in range(100):
+                if not pid_alive(pid):
+                    gone = True
+                    break
+                time.sleep(0.2)
+            self.assertTrue(gone, "Chrome %d still runs after its program ended" % pid)
+        finally:
+            easel.set_origin(ORIGIN)
+            site.close()
+
+
+class Bookmark(unittest.TestCase):
+    """Q29: runs with the bookmark, clicked in the student's own Chrome. easel keeps no sign-in for them."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="easel-q29-home-"))
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q29-notes-"))
+
+    def tearDown(self):
+        easel.set_origin(ORIGIN)
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def env(self):
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV}
+        # No Chrome at that path: a bookmark run must not need easel's Chrome.
+        env.update(EASEL_HOME=str(self.home), EASEL_NO_UPDATE="1", EASEL_CHROME=str(self.home / "no-chrome"))
+        return env
+
+    def helper(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), *args], env=self.env(), capture_output=True, text=True,
+                              encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.root))
+
+    def config(self):
+        return json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+
+    def args(self):
+        import types
+        return types.SimpleNamespace(units=["ABC101"], root=str(self.root), target=None, port=easel.DEFAULT_PORT, canvas=ORIGIN, media=False,
+                                     tidy=False, no_feedback=False, refresh_feedback=False, reset_edited=False, full=False)
+
+    def test_switch_to_the_bookmark_and_back(self):
+        import types
+        import urllib.parse
+        from unittest import mock
+        r = self.helper("bookmark", "--agent")
+        self.assertTrue(r.stdout.startswith("CANVAS_NEEDED"), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+        r = self.helper("bookmark", "--canvas", ORIGIN, "--agent")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("BOOKMARK_ADD"), r.stdout)
+        self.assertIn("To use a saved sign-in instead", r.stdout)
+        self.assertEqual((self.config()["canvas"], self.config()["bookmark"]), (ORIGIN, True))
+        page = (self.home / "bookmark.html").read_text(encoding="utf-8")
+        href = html.unescape(page.split('id="bookmark" href="', 1)[1].split('"', 1)[0])
+        self.assertTrue(href.startswith("javascript:void("), href[:40])
+        code = urllib.parse.unquote(href[len("javascript:"):])
+        self.assertIn('C = "%s"' % ORIGIN, code)
+        self.assertIn("canvadocs", code)                 # the viewer step travels with the bookmark
+        self.assertNotIn("#", href, "a # in the address would end it early")
+        # A saved sign-in on disk stays, and the line says where.
+        (self.home / "chrome" / "Default").mkdir(parents=True)
+        r = self.helper("bookmark", "--agent")
+        self.assertIn("saved sign-in stays in", r.stdout)
+        # A finished sign-in switches back to the saved sign-in.
+        said = []
+        with mock.patch.object(easel, "STATE", self.home), mock.patch.object(easel, "chrome_or_stop", return_value=(Path("chrome"), [])), \
+                mock.patch.object(easel, "signin_window", return_value=True), mock.patch.object(easel, "end_stray_chrome"), \
+                mock.patch.object(easel, "say", side_effect=said.append):
+            self.assertEqual(easel.cmd_signin(types.SimpleNamespace(canvas=None, agent=True)), 0)
+        self.assertNotIn("bookmark", self.config())
+        self.assertIn("easel uses this saved sign-in from now on", " ".join(said))
+
+    def test_a_bookmark_run_waits_for_its_own_click(self):
+        (self.home / "config.json").write_text(json.dumps({"canvas": ORIGIN, "bookmark": True}), encoding="utf-8")
+        p = subprocess.Popen([sys.executable, str(SCRIPTS / "easel.py"), "run", "ABC101", "--agent", "--root", str(self.root)], env=self.env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
+        try:
+            lines = []
+            for line in p.stdout:
+                lines.append(line)
+                if line.startswith("BOOKMARK_CLICK"):
+                    break
+            out = "".join(lines)
+            self.assertIn("BOOKMARK_CLICK: ask the student to click the easel bookmark", out)
+            self.assertNotIn("CHROME_NEEDED", out)
+            self.assertNotIn("NO_KEYRING", out)
+            status = next((self.home / "runs").glob("*/status.json"))
+            st = json.loads(status.read_text(encoding="utf-8"))
+            base = f"http://127.0.0.1:{st['port']}"
+
+            def get(path, origin=ORIGIN):
+                req = urllib.request.Request(base + path, headers={"Origin": origin} if origin else {})
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        return r.status, r.read().decode()
+                except urllib.error.HTTPError as e:
+                    return e.code, ""
+            code, body = get("/bookmark")
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"easel": "bookmark", "run": status.parent.name, "units": ["ABC101"], "waiting": True})
+            self.assertEqual(get("/bookmark", "https://evil.example")[0], 404)
+            self.assertEqual(get("/bookmark", None)[0], 404)
+            self.assertEqual(get("/scrape.js?run=another-run")[0], 404, "a click for another run gets nothing")
+            self.assertEqual(get("/scrape.js")[0], 404)
+            self.assertEqual(json.loads(get("/bookmark")[1])["waiting"], True, "a refused request does not take the run")
+        finally:
+            p.kill()
+            p.wait(timeout=30)
+            p.stdout.close()
+
+    def test_nobody_clicks(self):
+        from unittest import mock
+        said = []
+        easel.set_origin(ORIGIN)
+        with mock.patch.object(easel, "STATE", self.home), mock.patch.object(easel, "BOOKMARK_MINUTES", 0.02), \
+                mock.patch.object(easel, "say", side_effect=said.append):
+            code = easel.bookmark_run(self.args(), True, self.root)
+        out = "\n".join(said)
+        self.assertEqual(code, 1, out)
+        self.assertIn("Click the easel bookmark on any Canvas page in Chrome", out)
+        self.assertIn("- ABC101: not updated: nobody clicked the easel bookmark within", out)
+        self.assertFalse(list(self.root.iterdir()), "nothing written")
+
+    def test_a_silent_tab_ends_the_run_and_an_old_bookmark_is_named(self):
+        from unittest import mock
+        said, box = [], {}
+        easel.set_origin(ORIGIN)
+        with mock.patch.object(easel, "STATE", self.home), mock.patch.object(easel, "BOOKMARK_SILENT", 1), \
+                mock.patch.object(easel, "say", side_effect=said.append):
+            t = threading.Thread(target=lambda: box.update(code=easel.bookmark_run(self.args(), True, self.root)), daemon=True)
+            t.start()
+            for _ in range(100):
+                found = list((self.home / "runs").glob("*/status.json"))
+                if found and json.loads(found[0].read_text(encoding="utf-8")).get("port"):
+                    break
+                time.sleep(0.1)
+            st = json.loads(found[0].read_text(encoding="utf-8"))
+            run_id = found[0].parent.name
+            req = urllib.request.Request(f"http://127.0.0.1:{st['port']}/scrape.js?run={run_id}&bookmark=0000000000", headers={"Origin": ORIGIN})
+            self.assertIn("const CFG", urllib.request.urlopen(req, timeout=10).read().decode())
+            t.join(timeout=60)                  # the tab says nothing more
+        out = "\n".join(said)
+        self.assertEqual(box.get("code"), 1, out)
+        self.assertIn("Reading 1 unit from Canvas.", out)
+        self.assertIn("- ABC101: not updated: the Canvas tab closed or left Canvas during the run.", out)
+        self.assertIn("Your easel bookmark is from an older easel", out)
+
+
+# ---------------------------------------------------------------- Q30
+class Command(unittest.TestCase):
+    """Q30: the easel command. The helper writes a launcher in ~/.easel/bin and asks once about the command path."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="easel-q30-home-"))
+        self.kit = self.home / ".claude" / "skills" / "easel"
+        shutil.copytree(ROOT / "skills" / "easel", self.kit, ignore=shutil.ignore_patterns("__pycache__"))
+        self.bin = self.home / ".easel" / "bin"
+        self.key = None
+        if os.name == "nt":
+            self.key = "Software\\easel-test-%s\\Environment" % os.urandom(3).hex()
+
+    def tearDown(self):
+        if self.key:
+            import winreg
+            for k in (self.key, self.key.rsplit("\\", 1)[0]):
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, k)
+                except OSError:
+                    pass
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV and not k.startswith("EASEL_")}
+        env.update(HOME=str(self.home), USERPROFILE=str(self.home), EASEL_HOME=str(self.home / ".easel"), EASEL_NO_UPDATE="1",
+                   SHELL="/bin/zsh", PYTHONIOENCODING="utf-8")
+        env.pop("ZDOTDIR", None)
+        if self.key:
+            env["EASEL_TEST_PATH_KEY"] = self.key
+        env.update(extra)
+        return env
+
+    def helper(self, *args, **extra):
+        return subprocess.run([sys.executable, str(self.kit / "scripts" / "easel.py"), *args], env=self.env(**extra), capture_output=True,
+                              text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.home))
+
+    def easel_command(self, *args, on_path=False, **extra):
+        """Run the launcher the way a student's terminal runs it: by name when its folder is on the command path."""
+        env = self.env(**extra)
+        if on_path:
+            env["PATH"] = str(self.bin) + os.pathsep + env.get("PATH", "")
+            cmd = ["cmd", "/c", "easel"] if os.name == "nt" else ["sh", "-c", 'exec easel "$@"', "easel"]
+        else:
+            cmd = ["cmd", "/c", str(self.bin / "easel.cmd")] if os.name == "nt" else [str(self.bin / "easel")]
+        return subprocess.run(cmd + list(args), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.home))
+
+    def path_entries(self):
+        if os.name == "nt":
+            import winreg
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.key) as k:
+                    value = winreg.QueryValueEx(k, "Path")[0]
+            except OSError:
+                return 0
+            return sum(1 for p in value.split(";") if os.path.normcase(p) == os.path.normcase(str(self.bin)))
+        rc = self.home / ".zshrc"
+        return rc.read_text(encoding="utf-8").count(easel.PATH_MARK) if rc.exists() else 0
+
+    def test_install_asks_once_and_the_command_runs(self):
+        # An agent's shell: the command is written, and the agent is asked to put the question to the student.
+        r = self.helper("install", "--agent")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PATH_QUESTION", r.stdout)
+        self.assertEqual(self.path_entries(), 0, "no change before a yes")
+        names = {"easel.cmd", "easel"} if os.name == "nt" else {"easel"}
+        self.assertEqual({p.name for p in self.bin.iterdir()}, names)
+        for name, data in easel.launchers().items():
+            self.assertEqual((self.bin / name).read_bytes(), data, name)
+        if os.name != "nt":
+            self.assertTrue(os.access(self.bin / "easel", os.X_OK))
+        want = (self.kit / "VERSION").read_text(encoding="utf-8").split()[0]
+        r = self.easel_command("version")
+        self.assertEqual(r.stdout.strip(), want, r.stdout + r.stderr)
+        # Words that name no command are unit codes. With no Chrome, the run stops before it reads anything.
+        r = self.easel_command("ABC101", "--agent", EASEL_CHROME=str(self.home / "no-chrome"))
+        self.assertTrue(r.stdout.startswith("CHROME_NEEDED"), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+        # The student says yes: one line, or one entry in the Windows user setting. A second yes adds nothing.
+        r = self.easel_command("install", "--path", "yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("added its folder to the command path", r.stdout)
+        self.assertEqual(self.path_entries(), 1)
+        r = self.easel_command("install", "--path", "yes")
+        self.assertEqual(self.path_entries(), 1, r.stdout)
+        self.assertNotIn("PATH_QUESTION", self.helper("install", "--agent").stdout)
+        if os.name != "nt":
+            line = next(x for x in (self.home / ".zshrc").read_text(encoding="utf-8").splitlines() if easel.PATH_MARK in x)
+            self.assertEqual(line, 'export PATH="$HOME/.easel/bin:$PATH"  ' + easel.PATH_MARK)
+        # Typed by name, the command names its other commands the same way. Typed by its path, it names the path.
+        r = self.easel_command("bookmark", "--agent", "--canvas", ORIGIN, on_path=True)
+        self.assertIn("run easel signin.", r.stdout, r.stdout + r.stderr)
+        r = self.easel_command("bookmark", "--agent", "--canvas", ORIGIN)
+        # Windows names the short form of the path, which has no space.
+        named = easel.windows_short_path(self.bin / "easel.cmd") if os.name == "nt" else str(self.bin / "easel")
+        self.assertIn(named + " signin", r.stdout, r.stdout + r.stderr)
+
+    def test_the_launcher_tells_the_helper_about_a_terminal(self):
+        """Git Bash's window gives a Windows Python pipes. The launcher's shell sees the terminal and says so."""
+        import types
+        from unittest import mock
+        clean = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV and k != "EASEL_TERMINAL"}
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(sys.stdin, "isatty", return_value=False):
+            self.assertFalse(easel.interactive(types.SimpleNamespace(agent=False)))
+            os.environ["EASEL_TERMINAL"] = "1"
+            self.assertTrue(easel.interactive(types.SimpleNamespace(agent=False)))
+            self.assertFalse(easel.interactive(types.SimpleNamespace(agent=True)))
+            os.environ["CLAUDECODE"] = "1"
+            self.assertFalse(easel.interactive(types.SimpleNamespace(agent=False)), "an agent wins over the terminal")
+        self.assertIn('[ -t 0 ] && [ -t 1 ]; then EASEL_TERMINAL=1', easel.LAUNCHER_SH)
+
+    def test_no_means_no_question_again(self):
+        r = self.helper("install", "--path", "no")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("install --path yes", r.stdout)
+        self.assertNotIn("PATH_QUESTION", self.helper("install", "--agent").stdout)
+        self.assertEqual(self.path_entries(), 0)
+
+    def test_a_copy_outside_the_skill_folders_writes_no_command(self):
+        r = subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), "version"], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.bin.exists())
+        self.helper("version")
+        self.assertTrue((self.bin / ("easel.cmd" if os.name == "nt" else "easel")).is_file())
+
+    @unittest.skipIf(os.name == "nt", "shell settings files are for macOS and Linux")
+    def test_shell_settings_file(self):
+        from unittest import mock
+        home = self.home
+        cases = [("/bin/zsh", ".zshrc"), ("/usr/bin/fish", ".config/fish/conf.d/easel.fish"), ("/bin/sh", ".profile")]
+        for shell, rel in cases:
+            with mock.patch.dict(os.environ, {"HOME": str(home), "SHELL": shell}), mock.patch.object(easel, "STATE", home / ".easel"):
+                os.environ.pop("ZDOTDIR", None)
+                self.assertEqual(easel.shell_settings()[0], home / rel, shell)
+        with mock.patch.dict(os.environ, {"HOME": str(home), "SHELL": "/bin/bash"}), mock.patch.object(easel, "STATE", home / ".easel"):
+            if sys.platform == "darwin":
+                self.assertEqual(easel.shell_settings()[0], home / ".bash_profile")
+                (home / ".profile").write_text("# the student's own\n", encoding="utf-8")
+                # A new .bash_profile would stop bash from reading the student's .profile.
+                self.assertEqual(easel.shell_settings()[0], home / ".profile")
+            else:
+                self.assertEqual(easel.shell_settings()[0], home / ".bashrc")
+            rc, line = easel.shell_settings()
+            rc.write_text("# no new line at the end", encoding="utf-8")
+            easel.add_to_command_path()
+            self.assertEqual(rc.read_text(encoding="utf-8"), "# no new line at the end\n" + line + "\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home), "SHELL": "/usr/bin/fish"}), mock.patch.object(easel, "STATE", home / ".easel"):
+            self.assertEqual(easel.shell_settings()[1], 'fish_add_path -g "$HOME/.easel/bin"  ' + easel.PATH_MARK)
+
+    def test_update_writes_the_new_command(self):
+        """A self-update replaces the launcher with the new helper's launcher."""
+        self.helper("install", "--path", "no")
+        release = release_files.stage(self.home / "release")
+        helper = (release / "easel.py").read_text(encoding="utf-8")
+        helper = helper.replace(f'VERSION = "{easel.VERSION}"', 'VERSION = "9.9.9"', 1)
+        helper = helper.replace("easel writes this file again after each update", "easel 9.9.9 writes this file again after each update")
+        (release / "easel.py").write_text(helper, encoding="utf-8")
+        (release / "VERSION").write_text("9.9.9 (test)\n", encoding="utf-8")
+        httpd = release_files.server(release, 0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            env = {"EASEL_FROM": f"http://127.0.0.1:{httpd.server_address[1]}/latest/download"}
+            r = subprocess.run([sys.executable, str(self.kit / "scripts" / "easel.py"), "update"], env={**self.env(), **env},
+                               capture_output=True, text=True, encoding="utf-8", timeout=120)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn("easel updated from", r.stdout, r.stdout + r.stderr)
+        for name in easel.launchers():
+            self.assertIn("easel 9.9.9 writes this file again", (self.bin / name).read_bytes().decode("utf-8"), name)
+        self.assertEqual((self.kit / "claude-in-chrome.md").read_bytes(), (release / "claude-in-chrome.md").read_bytes())
+
+
+class Sandbox(unittest.TestCase):
+    """Q31: Codex runs an agent's commands in a sandbox that blocks Chrome, the network and easel's folder. The agent gets
+    one SANDBOXED line, runs the command again outside the sandbox, and the student approves that once."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="easel-q31-"))
+
+    def tearDown(self):
+        for d in self.tmp.rglob("*"):
+            if d.is_dir():
+                d.chmod(0o755)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def helper(self, *args, home, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV and not k.startswith("EASEL_")}
+        env.update(EASEL_HOME=str(home), EASEL_NO_UPDATE="1", EASEL_CHROME=str(self.tmp / "no-chrome"), PYTHONIOENCODING="utf-8")
+        env.update(extra)
+        return subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), *args], env=env, capture_output=True, text=True,
+                              encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.tmp))
+
+    def test_codex_sandbox_gets_one_line_and_nothing_is_written(self):
+        home = self.tmp / "home"
+        for args in (["IFB101", "--agent", "--background", "--canvas", "https://canvas.example.edu"],
+                     ["start", "IFB101", "--canvas", "https://canvas.example.edu"], ["signin", "--agent"], ["bookmark", "--agent"]):
+            r = self.helper(*args, home=home, CODEX_SANDBOX="seatbelt", CODEX_THREAD_ID="t1")
+            self.assertEqual(r.returncode, 2, args)
+            self.assertTrue(r.stdout.startswith("SANDBOXED: the agent ran easel inside its sandbox."), r.stdout + r.stderr)
+            self.assertIn("Nothing was read.", r.stdout)
+            self.assertEqual(r.stderr, "", args)
+        self.assertFalse(home.exists())
+        # The version check works inside the sandbox, so the agent learns that easel is installed.
+        r = self.helper("version", home=home, CODEX_SANDBOX="seatbelt")
+        self.assertEqual(r.stdout.strip(), easel.VERSION)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "folder modes do not stop this user")
+    def test_a_refused_write_names_the_folder_with_no_traceback(self):
+        # Another agent's sandbox refuses a write with no variable that names it.
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        locked.chmod(0o555)
+        home = locked / "home"
+        r = self.helper("IFB101", "--agent", "--background", "--canvas", "https://canvas.example.edu", home=home)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith(f"SANDBOXED: easel could not write {home}"), r.stdout)
+        self.assertIn("Run the same command again outside the sandbox", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+class Background(unittest.TestCase):
+    """Q30: an agent's run goes on in a program of its own. The command returns when the student must act or the run ends."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="easel-q30-bg-"))
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q30-notes-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def helper(self, *args, timeout=120):
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV}
+        env.update(EASEL_HOME=str(self.home), EASEL_NO_UPDATE="1", EASEL_CHROME=str(self.home / "no-chrome"), EASEL_COMMAND="easel")
+        return subprocess.run([sys.executable, str(SCRIPTS / "easel.py"), *args], env=env, capture_output=True, text=True,
+                              encoding="utf-8", timeout=timeout, stdin=subprocess.DEVNULL, cwd=str(self.root))
+
+    def test_a_run_that_stops_at_once(self):
+        r = self.helper("ABC101", "--agent", "--background")
+        self.assertTrue(r.stdout.startswith("CHROME_NEEDED"), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2)
+        (d,) = list((self.home / "background").iterdir())
+        self.assertEqual((d / "end").read_text(encoding="utf-8"), "2")
+
+    def test_a_bookmark_run_hands_back_at_the_click(self):
+        (self.home / "config.json").write_text(json.dumps({"canvas": ORIGIN, "bookmark": True}), encoding="utf-8")
+        t0 = time.time()
+        r = self.helper("ABC101", "--agent", "--background", "--root", str(self.root))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(time.time() - t0, 60)
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[-2].startswith("BOOKMARK_CLICK: ask the student to click the easel bookmark"), r.stdout)
+        self.assertTrue(lines[-1].startswith("STILL_RUNNING: easel goes on in the background. Run easel wait --run "), r.stdout)
+        run_id = lines[-1].split("--run ")[1].split()[0]
+        # The next wait prints only new lines.
+        r = self.helper("wait", "--run", run_id, "--max", "1")
+        self.assertEqual(r.stdout.splitlines(), [lines[-1]], r.stdout)
+        # The run's program ends with no summary, as when the system stops it. The next wait says so.
+        pid = int((self.home / "background" / run_id / "pid").read_text(encoding="utf-8"))
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=60)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        for _ in range(100):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        r = self.helper("wait", "--run", run_id, "--max", "10")
+        self.assertIn("easel stopped without a summary", r.stdout)
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(list(self.root.iterdir()), "nothing written")
+
+    @unittest.skipIf(os.name == "nt", "a stop from another program is a POSIX signal")
+    def test_a_stopped_bookmark_run_ends_truthfully(self):
+        (self.home / "config.json").write_text(json.dumps({"canvas": ORIGIN, "bookmark": True}), encoding="utf-8")
+        r = self.helper("ABC101", "--agent", "--background", "--root", str(self.root))
+        run_id = r.stdout.splitlines()[-1].split("--run ")[1].split()[0]
+        os.kill(int((self.home / "background" / run_id / "pid").read_text(encoding="utf-8")), signal.SIGTERM)
+        r = self.helper("wait", "--run", run_id, "--max", "60")
+        self.assertEqual(r.returncode, 130, r.stdout)
+        self.assertIn("- ABC101: not updated: you cancelled the run.", r.stdout)
+
+
+class GradeScale(unittest.TestCase):
+    """Q30: a terminal run asks for the grade scale when Canvas shows none (owner, 2026-10-19)."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="easel-q30-scale-"))
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q30-notes-"))
+
+    def tearDown(self):
+        easel.set_origin(ORIGIN)
+        shutil.rmtree(self.home, ignore_errors=True)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_terminal_asks_for_the_scale(self):
+        from unittest import mock
+        bundle = make_bundle()
+        del bundle["course"]["grading_scheme"]
+        said = []
+        with mock.patch.object(easel, "STATE", self.home):
+            easel.save_config({"canvas": ORIGIN, "root": str(self.root)})
+            run_unit(bundle, self.root, cache=True)
+            grades = next(self.root.glob("ABC101*")) / "2 Assessments" / "Grades.md"
+            self.assertNotIn("HD", grades.read_text(encoding="utf-8"))
+            with mock.patch("builtins.input", side_effect=["9:x", "2"]) as asked, mock.patch.object(easel, "say", side_effect=said.append):
+                easel.ask_scale(["ABC101"], self.root)
+            self.assertEqual(asked.call_count, 2)
+            self.assertEqual(easel.load_config()["hosts"]["canvas.example.edu"]["scale"][0], ["HD", 0.85])
+        out = "\n".join(said)
+        self.assertIn("  2. HD to F: HD from 85%", out)
+        self.assertIn("That is not a scale.", out)
+        self.assertIn("The Grades notes now show the mark you need for each grade.", out)
+        self.assertIn("HD", grades.read_text(encoding="utf-8"))
+
+    def test_enter_skips(self):
+        from unittest import mock
+        said = []
+        with mock.patch.object(easel, "STATE", self.home), mock.patch("builtins.input", side_effect=[""]), \
+                mock.patch.object(easel, "say", side_effect=said.append):
+            easel.ask_scale(["ABC101"], self.root)
+            self.assertNotIn("hosts", easel.load_config())
+        self.assertIn("No scale saved.", "\n".join(said))
+
+
+def pid_alive(pid):
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 if __name__ == "__main__":
