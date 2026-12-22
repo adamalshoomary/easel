@@ -10,6 +10,7 @@ After a deliberate change to the notes, write the expected files again, then rea
 
     EASEL_WRITE_EXPECTED=1 python3 -m unittest discover -s easel/tests -p test_whole_command.py
 """
+import base64
 import html
 import json
 import os
@@ -303,6 +304,84 @@ class WholeCommand(unittest.TestCase):
         self.assertEqual(self.staging() - self.temp_before, set())
         self.assertEqual([d for d in (self.home / "runs").glob("*/downloads")], [])
         sys.stderr.write("\n")
+
+    def test_marked_documents(self):
+        """Q50: each marked document opens in Chrome as a page of its own, and all of them reach the notes. The pages come
+        from a made-up document viewer. Chrome sends every name that ends in .localhost to this computer."""
+        import types
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Viewer(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, body, ctype="application/json"):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                part = urllib.parse.urlsplit(self.path).path.split("/")
+                if part[1] == "doc":
+                    page = f"<!doctype html><title>x</title><script>setTimeout(() => {{ window.DocViewer = {{accessToken: '{part[2]}', documentId: '{part[2]}'}}; }}, 200)</script>"
+                    return self.answer(page.encode(), "text/html")
+                if part[-1] == "annotations":
+                    return self.answer(json.dumps({"data": [{"id": "1", "type": "point", "contents": "on " + part[3]}]}).encode())
+                if part[-1] == "is_ready":
+                    return self.answer(b'{"ready": true}')
+                if part[1] == "pdf":
+                    return self.answer(b"%PDF " + part[2].encode(), "application/pdf")
+                self.send_error(404)
+
+            def do_POST(self):
+                link = self.path.endswith("single-use-download-link")
+                self.answer(json.dumps({"singleUseDownloadUrl": "/pdf/" + self.path.split("/")[3]} if link else {"mergedDocumentId": "m"}).encode())
+        site = ThreadingHTTPServer(("127.0.0.1", 0), Viewer)
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        docs = [{"key": k, "url": f"http://canvadocs.localhost:{site.server_port}/doc/{k}"} for k in ("one", "two", "three")]
+        downloads, feedback = self.home / "downloads", self.home / "feedback"
+        downloads.mkdir()
+        feedback.mkdir()
+        exe, extra = easel.chrome_or_stop()
+        chrome = easel.Chrome(exe, self.profile, extra=extra)
+        try:
+            chrome.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads), "eventsEnabled": True})
+            tab = easel.Tab(chrome)
+            tab.go(docs[0]["url"] + "#easel=" + urllib.parse.quote(json.dumps({"run": "r1", "docs": docs})))
+            easel.viewer_pages(chrome, tab, types.SimpleNamespace(id="r1"), downloads, feedback)
+        finally:
+            chrome.close()
+            site.shutdown()
+            site.server_close()
+        got = json.loads((feedback / "easel-feedback-r1.json").read_text(encoding="utf-8"))["results"]
+        self.assertEqual([(x["key"], x["status"], x["annotations"][0]["contents"]) for x in got], [(k, "ok", "on " + k) for k in ("one", "two", "three")])
+        self.assertEqual([base64.b64decode(x["pdf"]) for x in got], [b"%PDF one", b"%PDF two", b"%PDF three"])
+        self.assertEqual(list(downloads.iterdir()), [])
+        self.assertNoChrome("marked documents")
+
+    def test_a_forced_stop_leaves_no_chrome(self):
+        """Q38: easel ends at once while Chrome hangs, as when a terminal window closes. Windows and Linux end Chrome
+        with easel. On macOS the next run ends it: a Chrome that stayed would hold easel's profile."""
+        self.site.hold(f"/api/v1/courses/{fake_canvas.CID}/assignment_groups")
+        p = self.start(console=True)
+        try:
+            self.assertTrue(self.site.held.wait(120), "the browser script never asked for the held list")
+            main = [pid for pid, browser in self.chrome() if browser]
+            self.assertEqual(len(main), 1, "one Chrome browser process")
+            if os.name != "nt":
+                os.kill(main[0], signal.SIGSTOP)            # it answers nothing, and no polite request ends it
+            p.kill()
+            p.communicate()
+        finally:
+            self.site.release()
+        if sys.platform != "darwin":
+            self.assertNoChrome("forced stop")
+        code, out = self.run_easel("run after a forced stop")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 of 1 unit updated", out)
+        self.assertNotes(self.expected(), self.masked(self.notes()), "run after a forced stop", skip=("INDEX.md",))
 
     # ---------------------------------------------------------------- the bookmark (Q29)
     def run_with_bookmark(self, home=None, root=None, console=False):

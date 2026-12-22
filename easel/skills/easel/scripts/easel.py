@@ -25,6 +25,7 @@ Python 3.8 or newer, standard library only. Runs on macOS, Windows and Linux.
 from __future__ import annotations
 
 import filecmp
+import fnmatch
 import hashlib
 import html
 import json
@@ -45,6 +46,74 @@ import zipfile
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# ---------------------------------------------------------------- long paths on Windows (Q38)
+# Windows reads a path over 260 characters as missing, unless the path starts with \\?\. A notes folder in a
+# university's OneDrive uses up to 80 of them. `Path` below hands Windows the long form of each long path.
+LONG_PATHS = os.name == "nt"
+
+
+def lp(p):
+    """A path as Windows takes it: a long one gets the prefix. A folder's limit is 248, and 240 leaves room."""
+    s = str(p)
+    return long_form(s) if LONG_PATHS and len(s) > 240 else s
+
+
+def long_form(s):
+    if s.startswith("\\\\?\\"):
+        return s
+    s = os.path.abspath(s)          # Windows takes the long form as it stands: no "/", "." or ".."
+    return "\\\\?\\UNC" + s[1:] if s.startswith("\\\\") else "\\\\?\\" + s
+
+
+def plain_form(s):
+    if s.startswith("\\\\?\\UNC\\"):
+        return "\\" + s[7:]
+    return s[4:] if s.startswith("\\\\?\\") else s
+
+
+class LongPath(type(Path())):
+    """A Path that works at any length on Windows. Python asks __fspath__ for the text that it gives to the system.
+    str() stays the plain path, which easel shows, compares and records."""
+
+    __slots__ = ()
+
+    def __fspath__(self):
+        return lp(self)
+
+    def resolve(self, strict=False):
+        return type(self)(plain_form(os.path.realpath(self)))
+
+    # pathlib reads folders through str() in some versions of Python, and through the short form of each parent.
+    def iterdir(self):
+        return iter([self / name for name in os.listdir(self)])
+
+    def glob(self, pattern):
+        first, _, rest = pattern.partition("/")
+        for p in self._inside(False):
+            if fnmatch.fnmatch(p.name, first):
+                if not rest:
+                    yield p
+                elif p.is_dir():
+                    yield from p.glob(rest)
+
+    def rglob(self, pattern):
+        return (p for p in self._inside(True) if fnmatch.fnmatch(p.name, pattern))
+
+    def _inside(self, deep):
+        try:
+            with os.scandir(self) as it:
+                found = [(self / e.name, deep and e.is_dir() and not e.is_symlink()) for e in it]
+        except OSError:
+            return          # missing, or refused: pathlib skips it too
+        for p, folder in found:
+            yield p
+            if folder:
+                yield from p._inside(True)
+
+
+if LONG_PATHS:
+    Path = LongPath
 
 VERSION = "5.1.1"
 REPO = "adamalshoomary/easel"
@@ -281,7 +350,7 @@ def plain_name(name):
 
 
 def link_path(from_dir: Path, target: Path):
-    rel = os.path.relpath(target, from_dir)
+    rel = os.path.relpath(str(target), str(from_dir))
     return urllib.parse.quote(rel.replace(os.sep, "/"), safe="/-_.~").replace("(", "%28").replace(")", "%29")
 
 
@@ -317,14 +386,6 @@ def file_sha(p: Path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()[:16]
-
-
-def lp(p):
-    """Windows needs the long-path prefix for paths over 260 characters."""
-    s = str(p)
-    if os.name == "nt" and len(s) > 240 and not s.startswith("\\\\?\\"):
-        return "\\\\?\\" + os.path.abspath(s)
-    return s
 
 
 def remove_file(p, seconds=3):
@@ -381,9 +442,11 @@ def replace_file(src, dst, seconds=3):
             return
 
 
-def write_text(p: Path, text: str):
-    Path(lp(p.parent)).mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".easel-tmp")
+def write_text(p: Path, text: str, shared=False):
+    """Write a file whole: a stop in the middle leaves the old one. `shared` is for the files that every run on this
+    computer writes. Two runs that start together would move each other's new file away (6.0.0)."""
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + (f".{os.getpid()}" if shared else "") + ".easel-tmp")
     deadline = time.time() + 3
     while True:
         try:
@@ -492,7 +555,7 @@ def load_config():
 
 def save_config(cfg):
     STATE.mkdir(parents=True, exist_ok=True)
-    write_text(STATE / "config.json", json.dumps(cfg, indent=1, ensure_ascii=False))
+    write_text(STATE / "config.json", json.dumps(cfg, indent=1, ensure_ascii=False), shared=True)
 
 
 def host_of(url):
@@ -548,11 +611,130 @@ def load_manifest(target: Path):
     return {}, 0.0, 0
 
 
+# ---------------------------------------------------------------- a run that stops halfway (Q38)
+# The manifest records what easel wrote, and a run writes it last. A run can stop before that: the terminal window
+# closes, the computer turns off, or a file is open in another program. The next run then took easel's own new text for
+# the student's edits, and those notes stopped updating. So a run writes one line here just before it changes a file.
+# The next run compares each line with the file on disk, and trusts only the lines that match.
+
+def unfinished_path(target):
+    return Path(target) / ".easel" / "unfinished.jsonl"
+
+
+def note_down(unit, **line):
+    """Add one line to the record of this run."""
+    p = unfinished_path(unit.target)
+    first = not unit.noted
+    if first:
+        c = unit.bundle["course"]
+        line = [{"canvas": ORIGIN, "course_id": c["id"], "course_name": c["name"], "easel": VERSION}, line]
+        p.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in (line if first else [line]))
+    deadline = time.time() + 3
+    while True:
+        try:
+            with open(lp(p), "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n" + text if first else text)      # an earlier run can have stopped in the middle of its last line
+            break
+        except PermissionError:
+            if os.name != "nt" or time.time() > deadline:
+                raise
+            time.sleep(0.1)
+    unit.noted = True
+
+
+def own_part(text):
+    """The part of a note that easel writes: no properties, and nothing under My notes."""
+    return split_my_notes(split_frontmatter(text)[1])[0]
+
+
+def finish_renames(T, line):
+    """Finish the renames that a run stopped in, or take them back when it had not moved every note aside yet."""
+    moves = [(T / a, T / b, T / c) for a, b, c in line["renames"]]
+    for old, aside, new in moves:
+        to = new if line.get("aside") else old
+        if aside.exists() and not to.exists():
+            to.parent.mkdir(parents=True, exist_ok=True)
+            replace_file(aside, to)
+
+
+def pick_up(unit):
+    """Take over what a stopped run wrote: `unit.old` becomes the record of the files as they are on disk."""
+    T = unit.target
+    p = unfinished_path(T)
+    if not p.exists():
+        return
+    lines = []
+    for x in read_text(p).split("\n"):
+        try:
+            x = json.loads(x)
+        except ValueError:
+            continue            # the line that the run stopped in
+        if isinstance(x, dict):
+            lines.append(x)
+    manifest = T / ".easel" / "manifest.json"
+    if manifest.exists() and any(x.get("manifest") == sha(read_text(manifest)) for x in lines):
+        remove_file(p)          # the run stopped after its last file, so the manifest holds it all
+        return
+    old = unit.old
+    if unit.old_format == 0 and lines:
+        old, unit.old_format = dict(lines[0]), 4         # the first run of this unit never finished
+    for x in lines:
+        for y in [x.get(k) for k in ("note", "files", "texts", "transcripts")] + [{"path": x["feedback"]["entry"]["pdf"]} if "feedback" in x else None]:
+            if y and (T / (y["path"] + ".easel-tmp")).exists():
+                remove_file(T / (y["path"] + ".easel-tmp"))          # a new file that the run had not put in place yet
+    notes, wrote, renames = old.get("notes") or [], {}, None
+    for x in lines + [{}]:
+        if renames and "aside" not in x:                 # the line before was the last word on these renames
+            finish_renames(T, renames)
+            if renames.get("aside"):
+                to = {a: c for a, _, c in renames["renames"]}
+                # The links in notes that this run had not reached yet still hold the names from before.
+                old["renamed"] = (old.get("renamed") or []) + list(to)
+                for n in notes:
+                    n["path"] = to.get(n.get("path"), n.get("path"))
+                wrote = {to.get(k, k): [{**y, "note": {**y["note"], "path": to.get(k, k)}} for y in ys] for k, ys in wrote.items()}
+            renames = None
+        if "renames" in x:
+            renames = x
+        elif "note" in x:
+            wrote.setdefault(x["note"]["path"], []).append(x)
+    records = {n.get("path"): n for n in notes}
+    for path, xs in wrote.items():
+        if not (T / path).exists():
+            continue
+        own = own_part(read_text(T / path))
+        now = sha(own)
+        hit = next((x["note"] for x in reversed(xs) if x["wrote"] == now), None)
+        if hit is None and now not in (xs[0]["was"], (records.get(path) or {}).get("sha")):
+            # The student changed the note after the run stopped. Take the record that explains most of its sections.
+            on_disk = section_record(own)
+            known = lambda n: sum(1 for k, v in (n.get("parts") or {}).items() if on_disk.get(k) == v)
+            hit = max([x["note"] for x in reversed(xs)] + ([records[path]] if path in records else []), key=known)
+        if hit is not None:
+            records[path] = hit
+    old["notes"] = list(records.values())
+    for kind, key, same in (("files", "id", file_sha), ("texts", "key", lambda f: sha(read_text(f))), ("transcripts", "key", lambda f: sha(read_text(f)))):
+        recs = {str(y.get(key)): y for y in old.get(kind) or []}
+        for x in lines:
+            y = x.get(kind)
+            if y and (T / y["path"]).exists() and same(T / y["path"]) == y["sha"]:
+                recs[str(y[key])] = y
+        old[kind] = list(recs.values())
+    for x in lines:
+        y = x.get("feedback")
+        if y and (T / y["entry"]["pdf"]).exists() and file_sha(T / y["entry"]["pdf"]) == y["entry"]["pdf_sha"]:
+            old["feedback"] = {**(old.get("feedback") or {}), y["key"]: y["entry"]}
+    unit.old = old
+
+
 class Unit:
     def __init__(self, code, target, root: Path):
         self.code, self.root = code.upper(), root
         self.target = target
         self.old, self.manifest_mtime, self.old_format = load_manifest(target) if target else ({}, 0.0, 0)
+        self.first_run = not self.old  # no run of this unit has finished yet
+        self.noted = False             # this run has a line in unfinished.jsonl
         self.index_note = None         # INDEX.md as this run wrote it
         self.mode = "update" if target and all((target / d).is_dir() for d in MANAGED[:3]) else "full"
         self.bundle = None
@@ -1851,7 +2033,7 @@ def web_page(path: Path, meta):
     if "html" in ct or ct.startswith("text/") or (meta.get("display_name") or "").lower().endswith((".htm", ".html")):
         return False
     try:
-        if meta.get("size") is not None and Path(lp(path)).stat().st_size == meta["size"]:
+        if meta.get("size") is not None and Path(path).stat().st_size == meta["size"]:
             return False
         with open(lp(path), "rb") as f:
             head = f.read(1024)
@@ -2405,6 +2587,7 @@ def recorded_paths(unit):
         v = m.get(k) or []
         out += [x.get("path") for x in (v.values() if isinstance(v, dict) else v) if isinstance(x, dict)]
     out += [x.get("pdf") for x in (m.get("feedback") or {}).values() if isinstance(x, dict)]
+    out += m.get("renamed") or []
     return [x for x in out if isinstance(x, str)]
 
 
@@ -2426,6 +2609,13 @@ def easel_links(text, unit, rel):
         best = next((x for x in found if ("/" + shown).endswith("/" + x)), found[0])
         return "](" + link_path((T / rel).parent, T / best) + ")"
     return LOCAL_LINK.sub(back, text)
+
+
+def note_record(T, n):
+    """The manifest's record of one note."""
+    return {"key": n["key"], "path": Path(n["path"]).relative_to(T).as_posix(), "module_ids": n.get("module_ids") or [],
+            "sections": n.get("count", 0), "sha": n.get("gen_sha"), **({"edited": True} if n.get("edited") else {}),
+            **({"parts": n["parts"]} if n.get("parts") else {})}
 
 
 def write_note(unit, planner, note, received, old_sha, legacy_sha, was_edited=False, no_record_ok=False, parts=None):
@@ -2500,6 +2690,7 @@ def write_note(unit, planner, note, received, old_sha, legacy_sha, was_edited=Fa
         if normalize(candidate) == normalize(cur):
             return "unchanged"
     text = render_fm(fm_items, user_blocks, TODAY) + gen + tail
+    note_down(unit, note=note_record(unit.target, note), wrote=sha(own_part(text)), was=None if cur is None else sha(own_part(cur)))
     write_text(path, text)
     if cur is not None:
         # The student's text under My notes and their own properties must read back unchanged.
@@ -2595,7 +2786,7 @@ OWN_ROW = re.compile(r"(?:\| |- )\[(?:[^\]\\]|\\.)*(\]\(.+\.md>?\))(?: \|[^|]*\|
 
 def index_untouched(text, unit):
     """Whether each line of an old index is one that easel writes, with a link to a note it recorded (Q48)."""
-    notes = {n.get("path", "").rsplit("/", 1)[-1] for n in unit.old.get("notes", [])}
+    notes = {p.rsplit("/", 1)[-1] for p in [n.get("path", "") for n in unit.old.get("notes", [])] + (unit.old.get("renamed") or [])}
     sections = note_sections(text)
     for k, t in sections:
         if k == "## Last update":
@@ -2751,7 +2942,7 @@ def backup_notes(T: Path, paths, label):
             if zf.testzip() is not None:
                 return None
             for f in files:
-                if zf.read(f.relative_to(T).as_posix()) != Path(lp(f)).read_bytes():
+                if zf.read(f.relative_to(T).as_posix()) != Path(f).read_bytes():
                     return None
     except Exception:
         return None
@@ -2781,7 +2972,7 @@ def pristine(e, prev, old_format):
     return sha(gen) == prev["sha"]
 
 
-def rename_notes(P, T, res):
+def rename_notes(unit, P, T, res):
     """Q35: rename notes in two phases, so that a swap or a chain of renames works.
     easel drops a rename whose target holds a file that stays, and that note keeps its old name."""
     moves = [(n, Path(n["rename_from"]), Path(n["path"])) for n in P.notes if n.get("rename_from") and Path(n["rename_from"]).exists()]
@@ -2802,11 +2993,14 @@ def rename_notes(P, T, res):
         moves = keep
         if not drop:
             break
-    staged = []
-    for i, (n, s, d) in enumerate(moves):
-        tmp = s.with_name(f"{s.name}.easel-rename-{i}")
+    staged = [(s.with_name(f"{s.name}.easel-rename-{i}"), s, d) for i, (n, s, d) in enumerate(moves)]
+    line = [[p.relative_to(T).as_posix() for p in (s, tmp, d)] for tmp, s, d in staged]
+    if staged:
+        note_down(unit, renames=line)
+    for tmp, s, d in staged:
         os.rename(lp(s), lp(tmp))
-        staged.append((tmp, s, d))
+    if staged:
+        note_down(unit, renames=line, aside=True)
     for tmp, s, d in staged:
         d.parent.mkdir(parents=True, exist_ok=True)
         os.rename(lp(tmp), lp(d))
@@ -2830,9 +3024,9 @@ def finalize(unit: Unit, phase="main"):
             src = p.get("move_from")
             if src and Path(src).exists() and not Path(p["path"]).exists():
                 Path(p["path"]).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src), p["path"])
+                shutil.move(lp(src), lp(p["path"]))
                 res["moved"] += 1
-        rename_notes(P, T, res)
+        rename_notes(unit, P, T, res)
         res["web_pages"] = []
         for p in P.fplan.values():
             bad = p.get("web_page")
@@ -2852,6 +3046,9 @@ def finalize(unit: Unit, phase="main"):
                 dest = dest.with_name(f"{st}-{fid}{ext}")
                 p["path"] = dest
             p["sha"] = file_sha(Path(src))
+            meta = (b.get("files") or {}).get(fid) or {}
+            note_down(unit, files={"id": fid, "name": meta.get("display_name"), "path": dest.relative_to(T).as_posix(),
+                                   "size": meta.get("size"), "updated_at": meta.get("updated_at"), "sha": p["sha"]})
             # Downloads wait in the system temp folder, which can sit on another drive than the notes (5.1.0).
             replace_file(src, dest)
         unit.drop_staging()
@@ -2870,7 +3067,7 @@ def finalize(unit: Unit, phase="main"):
             continue
         if phase != "main":
             old_sha, legacy, was_edited, parts = n.get("gen_sha"), None, n.get("edited", False), n.get("parts")
-        elif unit.old_format == 4:
+        elif unit.old_format == 4 or prev.get("parts"):      # a v3 folder has parts where a stopped run wrote the note
             old_sha, legacy, was_edited, parts = prev.get("sha"), None, bool(prev.get("edited")), prev.get("parts")
         else:
             old_sha, legacy, was_edited, parts = None, prev.get("sha"), False, None
@@ -2905,16 +3102,13 @@ def finalize(unit: Unit, phase="main"):
                 for e in gone:
                     e["path"].unlink()
                     res["removed"].append(e["path"].name)
-    changes = diff_changes(unit.old, P, b) if unit.old else {}
+    changes = {} if unit.first_run else diff_changes(unit.old, P, b)
     summary_lines = summary_for(unit, changes)
     index_note = write_index(unit, P, [f"{TODAY}: " + "; ".join(summary_lines[1:]) if len(summary_lines) > 1 else f"{TODAY}: no changes on Canvas"])
     manifest = {
         "version": 4, "easel": VERSION, "canvas": ORIGIN, "course_id": b["course"]["id"], "course_name": b["course"]["name"],
         "course_code": b["course"].get("course_code"), "scraped": TODAY, "scraped_at": b.get("scraped_at"),
-        "notes": [{"key": n["key"], "path": Path(n["path"]).relative_to(T).as_posix(), "module_ids": n.get("module_ids") or [],
-                   "sections": n.get("count", 0), "sha": n.get("gen_sha"), **({"edited": True} if n.get("edited") else {}),
-                   **({"parts": n["parts"]} if n.get("parts") else {})} for n in P.notes + [index_note]]
-                 + held,
+        "notes": [note_record(T, n) for n in P.notes + [index_note]] + held,
         "modules": [{"id": m["id"], "name": m["name"], "items": [{"key": it.get("page_url") or f"{it['type']}:{it.get('content_id')}",
                      "type": it["type"], "title": it["title"], "updated_at": it.get("updated_at")} for it in m["items"] if it["type"] != "SubHeader"]}
                     for m in b.get("modules") or []],
@@ -2929,7 +3123,12 @@ def finalize(unit: Unit, phase="main"):
         "texts": [{"key": k, "path": Path(p["path"]).relative_to(T).as_posix(), "sha": p["sha"], "words": p["words"]}
                   for k, p in P.xplan.items() if not p.get("missing") and p.get("sha")],
     }
-    write_text(T / ".easel" / "manifest.json", json.dumps(manifest, indent=1, ensure_ascii=False))
+    text = json.dumps(manifest, indent=1, ensure_ascii=False)
+    if unfinished_path(T).exists():
+        note_down(unit, manifest=sha(text))
+    write_text(T / ".easel" / "manifest.json", text)
+    remove_file(unfinished_path(T))        # the manifest holds it all now
+    unit.noted = False
     if phase == "main" and (T / ".canvas-manifest.json").exists() and res.get("backup"):
         (T / ".canvas-manifest.json").unlink()
     unit.ledger = build_ledger(unit, P)
@@ -3008,8 +3207,9 @@ def write_generated(unit, P, plan, what):
                 p["sha"] = None
                 continue
         text = render_fm(p["fm"], [], TODAY) + p["text"]
-        write_text(path, text)
         p["sha"] = sha(text)
+        note_down(unit, **{what: {"key": key, "path": path.relative_to(unit.target).as_posix(), "sha": p["sha"], "words": p["words"]}})
+        write_text(path, text)
         tr["new" if cur is None else "written"].append(path.name)
 
 
@@ -3357,7 +3557,7 @@ def summary_for(unit, changes):
     n_tx = len(tx.get("new", [])) + len(tx.get("written", []))
     if n_tx:
         bits.append(f"{n_tx} deck{'s' if n_tx != 1 else ''} or document{'s' if n_tx != 1 else ''} as text")
-    if not unit.old:
+    if unit.first_run:
         bits.append(f"first run: {len(P.notes)} notes")
     if not bits and unit.result.get("written"):
         names = [os.path.splitext(x)[0] for x in unit.result["written"][:3]]
@@ -3554,10 +3754,13 @@ def apply_feedback(units, data):
             if dest.exists() and (not prev or (T / prev) != dest or (entry.get("pdf_sha") and file_sha(dest) != entry.get("pdf_sha"))):
                 dest = folder / f"{stem} (annotated {TODAY}).pdf"
             folder.mkdir(parents=True, exist_ok=True)
-            with open(lp(dest), "wb") as f:
-                f.write(blob)
             entry["pdf"] = dest.relative_to(T).as_posix()
             entry["pdf_sha"] = hashlib.sha256(blob).hexdigest()[:16]
+            note_down(u, feedback={"key": r["key"], "entry": entry})
+            tmp = dest.with_name(dest.name + ".easel-tmp")      # whole or not at all: half a PDF looked like the student's own file
+            with open(lp(tmp), "wb") as f:
+                f.write(blob)
+            replace_file(tmp, dest)
             u.result.setdefault("feedback_saved", []).append(short_title(a["name"]))
         elif not worked:
             u.result.setdefault("feedback_problems", []).append(f"{a['name']}: {r.get('status')}")
@@ -4267,6 +4470,8 @@ def carry_last(bundle, old):
 
 def plan_unit(unit: Unit, bundle):
     unit.raw_status = dict(bundle.get("api_status") or {})
+    if unit.target is not None:
+        pick_up(unit)
     bundle = reuse_last(unit, bundle)
     bundle = keep_previous(unit, bundle)
     unit.bundle = bundle
@@ -4412,7 +4617,7 @@ class Server:
                             u.error = f"planning failed: {e}\n{traceback.format_exc()}"
                             return self.reply(200, json.dumps({"error": str(e)}), "application/json")
                         # Saved after planning: a failed read keeps the last good data, and data from the wrong course is never saved.
-                        write_text(bundle_path(u.code), u.bundle_json)
+                        write_text(bundle_path(u.code), u.bundle_json, shared=True)
                         S.t_files[u.code] = time.time()
                         u.need_n = len(need)
                         return self.reply(200, json.dumps({"need": need, "feedback": keys}), "application/json")
@@ -4525,15 +4730,44 @@ class LocalHTTPServer(ThreadingHTTPServer):
     """The helper's web server on 127.0.0.1. HTTPServer looks up its own name when it starts, and on some Macs that
     lookup took over 10 s, so the run stopped with "the helper did not start" (5.1.0). The name is never used."""
 
+    # On Windows, Python's servers let two programs open one port, and a request then reaches either of them (6.0.0).
+    allow_reuse_address = os.name != "nt"
+
     def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
+
+
+def open_server(first, handler):
+    """The helper's web server on the first free port from `first` on. The port is taken in the same step that finds it
+    free, so two runs that start together get two ports (6.0.0)."""
+    for port in range(first, first + PORTS):
+        try:
+            return LocalHTTPServer(("127.0.0.1", port), handler)
+        except OSError:
+            continue        # in use, or kept by Windows for itself
+    raise OSError("no free port between %d and %d" % (first, first + PORTS - 1))
 
 
 HELPER_START_S = 60      # how long a run waits for its helper to listen
 
 
 def serve(args, ready=None, stop=None, feedback_dirs=None):
+    """Hold the lock of every unit from the start of the helper to its end (Q54)."""
+    locks = lock_units(Path(args.root or "."), args.units, args.run, own_program=ready is None)
+    if locks is None:
+        Run(args.run).set(state="busy")
+        return
+    try:
+        serve_units(args, ready, stop, feedback_dirs)
+    finally:
+        for lock in locks:
+            lock.release()
+
+
+def serve_units(args, ready=None, stop=None, feedback_dirs=None):
     """The helper for one run. `start` runs it as its own program. `run` runs it in a thread of the same program:
     `ready` receives the Server, `stop` ends the wait (its `reason` goes into the summary), and the feedback file
     is looked for in `feedback_dirs` only."""
@@ -4551,10 +4785,11 @@ def serve(args, ready=None, stop=None, feedback_dirs=None):
     set_origin(args.canvas, units)
     run = Run(args.run)
     srv = Server(units, args.port, run, bookmark=getattr(args, "bookmark", False))
-    httpd = LocalHTTPServer(("127.0.0.1", args.port), srv.handler())
+    httpd = open_server(args.port, srv.handler())
+    srv.port = httpd.server_port        # before the first request: the browser script gets this port
     # Write "waiting" before the first request can come: a late one overwrote "running", or stopped the run on Windows (5.1.1).
     started = time.time()
-    run.set(state="waiting", port=args.port, started=started, pid=os.getpid())
+    run.set(state="waiting", port=srv.port, started=started, pid=os.getpid())
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     if ready:
         ready(srv)
@@ -4590,10 +4825,11 @@ def serve(args, ready=None, stop=None, feedback_dirs=None):
     if srv.viewer_expected and not stopped():
         run.set(state="viewer", viewer=len(srv.viewer_expected))
         dirs = list(feedback_dirs) if feedback_dirs is not None else download_dirs()[0]
-        deadline = time.time() + 900
+        deadline = time.time() + (900 if feedback_dirs is None else VIEWER_S + 300)
         name = f"easel-feedback-{run.id}"
-        found = None
-        while time.time() < deadline and not found and not stopped():
+        found = last = None
+        while not found and not last:
+            last = time.time() >= deadline or stopped()     # look once more after a stop: Chrome closed, and easel handed over what it has
             for d in dirs:
                 for f in d.glob(name + "*.json"):
                     try:
@@ -4606,7 +4842,8 @@ def serve(args, ready=None, stop=None, feedback_dirs=None):
                         pass
                 if found:
                     break
-            time.sleep(1.5)
+            if not found and not last:
+                time.sleep(1.5)
         if found:
             try:
                 data = json.loads(found.read_text(encoding="utf-8"))
@@ -4647,17 +4884,6 @@ def clear_old_staging():
                 d.rmdir()        # refuses a folder that holds anything
         except OSError:
             pass
-
-
-def free_port(p):
-    for port in range(p, p + PORTS):
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
-    raise SystemExit("No free port between %d and %d." % (p, p + PORTS - 1))
 
 
 def loader_js(port, run_id):
@@ -4857,14 +5083,21 @@ def check_update():
 LAUNCHER_SH = r"""#!/bin/sh
 # easel: updates your Canvas notes. This file starts the easel helper with Python 3.8 or newer.
 # easel writes this file again after each update, so a change here does not stay.
-helper="$HOME/.claude/skills/easel/scripts/easel.py"
-[ -f "$helper" ] || helper="$HOME/.agents/skills/easel/scripts/easel.py"
+home="$HOME"
+me="$0"
+# Git Bash on Windows: a university can point HOME at a network drive. The agents and easel use the Windows user folder.
+if [ -n "$USERPROFILE" ] && command -v cygpath >/dev/null 2>&1; then
+  home="$(cygpath -u "$USERPROFILE")"
+  me="$(cygpath -u "$0")"
+fi
+helper="$home/.claude/skills/easel/scripts/easel.py"
+[ -f "$helper" ] || helper="$home/.agents/skills/easel/scripts/easel.py"
 if [ ! -f "$helper" ]; then
   echo "easel: the easel files are missing. Install easel again: https://adamalshoomary.github.io/easel/" >&2
   exit 1
 fi
 # The helper names its commands the way the student types them: "easel" when this file is on the command path.
-if [ "$(command -v easel 2>/dev/null)" = "$0" ]; then EASEL_COMMAND=easel; else EASEL_COMMAND="$0"; fi
+if [ "$(command -v easel 2>/dev/null)" = "$me" ]; then EASEL_COMMAND=easel; else EASEL_COMMAND="$me"; fi
 export EASEL_COMMAND
 # Git Bash's window gives a Windows Python pipes, so the helper cannot see the terminal. This shell can.
 if [ -t 0 ] && [ -t 1 ]; then EASEL_TERMINAL=1; export EASEL_TERMINAL; fi
@@ -4896,6 +5129,7 @@ if not exist "%EASEL_HELPER%" set "EASEL_HELPER=%USERPROFILE%\.agents\skills\eas
 if not exist "%EASEL_HELPER%" goto missing
 rem The helper names its commands the way the student types them: "easel" when this file is on the command path.
 rem Else this file's path. A path with a space gets its short form, which has none, so cmd.exe and PowerShell both run it.
+rem Some drives keep no short names. The helper then names the command as cmd /c "path", which both of them run too.
 set "EASEL_COMMAND=%~f0"
 if not "%EASEL_COMMAND: =%"=="%EASEL_COMMAND%" set "EASEL_COMMAND=%~sf0"
 for %%I in (easel.cmd) do if /i "%%~$PATH:I"=="%~f0" set "EASEL_COMMAND=easel"
@@ -5119,9 +5353,8 @@ def cmd_install(args):
         cfg["path"] = answer
         save_config(cfg)
     # A shell on macOS and Linux reads ~ as the home folder. Windows needs the whole path, in its short form
-    # when it holds a space: PowerShell refuses a quoted command with words after it.
-    full = windows_short_path(launcher_path()) if os.name == "nt" else short_path(launcher_path())
-    full = f'"{full}"' if " " in full else full
+    # when it holds a space.
+    full = as_typed(windows_short_path(launcher_path()) if os.name == "nt" else short_path(launcher_path()))
     lines = [f"easel {VERSION} is installed."]
     if added:
         lines.append(f"easel added its folder to the command path in {added}. "
@@ -5241,11 +5474,13 @@ def cmd_start(args):
     STATE.mkdir(parents=True, exist_ok=True)
     clear_old_staging()
     root, units = setup_run(args)
-    port = free_port(args.port)
+    if unit_is_busy(root, args.units):
+        print(BUSY)
+        sys.exit(2)
     run_id = new_run_id()
     run = Run(run_id)
-    write_text(STATE / "last", run_id)
-    cmd = [sys.executable, str(Path(__file__).resolve()), "_serve", *args.units, "--root", str(root), "--port", str(port),
+    write_text(STATE / "last", run_id, shared=True)
+    cmd = [sys.executable, str(Path(__file__).resolve()), "_serve", *args.units, "--root", str(root), "--port", str(args.port),
            "--canvas", ORIGIN, "--run", run_id]
     for flag, on in (("--media", args.media), ("--tidy", args.tidy), ("--no-feedback", args.no_feedback),
                      ("--refresh-feedback", args.refresh_feedback), ("--reset-edited", args.reset_edited), ("--full", args.full)):
@@ -5259,14 +5494,16 @@ def cmd_start(args):
     else:
         proc = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
     deadline = time.time() + HELPER_START_S
-    while True:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                break
-        except OSError:
-            if time.time() > deadline or proc.poll() is not None:
-                raise SystemExit("The helper did not start. See " + str(run.dir / "server.log"))
-            time.sleep(0.1)
+    # The helper writes its port once it listens. Another run can answer on the port that this run asked for first.
+    port = run.status().get("port")
+    while not port:
+        if run.status().get("state") == "busy":         # another start took the unit a moment ago
+            print(BUSY)
+            sys.exit(2)
+        if time.time() > deadline or proc.poll() is not None:
+            raise SystemExit("The helper did not start. See " + str(run.dir / "server.log"))
+        time.sleep(0.1)
+        port = run.status().get("port")
     print_plan(root, units, msg)
     # Two runs can share one computer. The agent passes this id to wait, so each wait reports its own run.
     print("RUN: " + run_id)
@@ -5291,7 +5528,7 @@ def cmd_wait(args):
         st = run.status()
         state = st.get("state")
         if state == "finished":
-            print(st.get("summary") or "finished")
+            say(st.get("summary") or "finished")
             return
         if state == "login":
             print("LOGIN: Canvas says the browser is not signed in. Ask the user to sign in to Canvas in the Chrome tab. "
@@ -5694,10 +5931,21 @@ def chrome_profile():
 
 
 def say(text):
+    # Windows PowerShell 5.1 reads captured output in the computer's old code page, where "…" shows as "ΓÇª" (Q38).
+    if os.name == "nt" and not sys.stdout.isatty():
+        text = text.replace("…", "...")
     try:
         print(text, flush=True)
     except OSError:
         pass        # the terminal closed: the run still ends cleanly
+
+
+def as_typed(name):
+    """A command name as the student types it. PowerShell takes a quoted path at the start of a line for text, and
+    cmd.exe refuses PowerShell's own "&". Both run cmd /c "path"."""
+    if " " not in name or name.startswith('"'):
+        return name
+    return f'cmd /c "{name}"' if name.lower().endswith(".cmd") else f'"{name}"'
 
 
 def self_command(sub):
@@ -5705,9 +5953,7 @@ def self_command(sub):
     and the launcher runs an update with the unit codes alone."""
     name = os.environ.get("EASEL_COMMAND")
     if name:
-        if " " in name and not name.startswith('"'):
-            name = f'"{name}"'
-        return name if sub == "run" else f"{name} {sub}"
+        return as_typed(name) if sub == "run" else f"{as_typed(name)} {sub}"
     return f'"{sys.executable}" "{HERE / "easel.py"}" {sub}'
 
 
@@ -5808,6 +6054,39 @@ def linux_password_store():
     return None
 
 
+def windows_parent_death(proc):
+    """Windows ends Chrome with easel, also after a forced stop or a closed terminal window (Q38). A hidden Chrome that
+    stayed would hold easel's profile, and each later run would stop. The job ends its programs when its last handle
+    closes, and this program holds the only one. Returns the handle, or None when Windows refuses the job."""
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = ctypes.c_void_p
+    k.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
+    k.SetInformationJobObject.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    k.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    k.CloseHandle.argtypes = (ctypes.c_void_p,)
+    job = k.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = job_limits(0x2000 | 0x0800)          # KILL_ON_JOB_CLOSE, and BREAKAWAY_OK for Chrome's own updater
+    if k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) and k.AssignProcessToJobObject(job, int(proc._handle)):
+        return job
+    k.CloseHandle(job)
+    return None
+
+
+def job_limits(flags):
+    """Windows' JOBOBJECT_EXTENDED_LIMIT_INFORMATION with these limit flags."""
+    import ctypes
+    n32, n64, size = ctypes.c_uint32, ctypes.c_int64, ctypes.c_size_t
+
+    class Limits(ctypes.Structure):
+        _fields_ = [("process_time", n64), ("job_time", n64), ("flags", n32), ("min_set", size), ("max_set", size), ("processes", n32),
+                    ("affinity", size), ("priority", n32), ("scheduling", n32), ("io", ctypes.c_uint64 * 6),
+                    ("process_memory", size), ("job_memory", size), ("peak_process", size), ("peak_job", size)]
+    return Limits(flags=flags)
+
+
 def linux_parent_death():
     """Return a call for a new child program on Linux: the system ends the child when easel ends, also after a forced
     stop. Chrome 158 can hang when its pipe closes while it restores its last session, and it then ignores SIGTERM
@@ -5853,6 +6132,7 @@ class Chrome:
                 args.insert(2, "--remote-debugging-io-pipes=%d,%d" % (hin, hout))
                 # Its own process group: Ctrl-C reaches easel, and easel closes Chrome.
                 self.proc = subprocess.Popen(args, startupinfo=si, close_fds=True, creationflags=0x00000200, **quiet)
+                self.job = windows_parent_death(self.proc)
             else:
                 import fcntl
                 die_with_parent = linux_parent_death()
@@ -6039,12 +6319,14 @@ class RunLock:
     would wait for one click, and a second run is refused (owner, 2026-10-19). The lock ends with the program that
     holds it, also after a crash."""
 
-    def __init__(self):
+    def __init__(self, path=None):
+        self.path = path
         self.f = None
 
     def take(self):
-        STATE.mkdir(parents=True, exist_ok=True)
-        f = open(STATE / "chrome.lock", "a+")
+        path = self.path or STATE / "chrome.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, "a+")
         try:
             if os.name == "nt":
                 import msvcrt
@@ -6074,6 +6356,55 @@ class RunLock:
 
 
 BUSY = "BUSY: another easel run is going on this computer. Nothing was read. Run easel again when it has finished."
+
+
+# Q54: the helper holds one lock for each unit that it writes. `run` and `start` can then never write one unit at once.
+def unit_lock(root, code):
+    key = hashlib.sha256(os.path.normcase(str(Path(root).resolve())).encode("utf-8") + b"|" + code.upper().encode("utf-8")).hexdigest()[:20]
+    return STATE / "locks" / f"{key}.lock"
+
+
+def lock_units(root, codes, run_id, own_program=False):
+    """Lock every unit, or none. Returns the locks, or None when another helper holds one of them."""
+    locks = []
+    for code in sorted({c.upper() for c in codes}):
+        lock = RunLock(unit_lock(root, code))
+        if not lock.take():
+            for x in locks:
+                x.release()
+            return None
+        locks.append(lock)
+        write_text(lock.path.with_suffix(".json"), json.dumps({"run": run_id, "pid": os.getpid(), "own_program": own_program}))
+    return locks
+
+
+def unit_is_busy(root, codes):
+    """Is another helper writing one of these units? A helper from `start` that no Canvas tab ever reached wrote nothing.
+    It ends here, so that an agent can start again at once."""
+    for code in codes:
+        path = unit_lock(root, code)
+        deadline, asked = time.time() + 5, False
+        while True:
+            lock = RunLock(path)
+            if lock.take():
+                lock.release()
+                break
+            try:
+                held = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+                waiting = held["own_program"] and Run(held["run"]).status().get("state") == "waiting"
+            except (OSError, ValueError, KeyError):
+                held, waiting = {}, False
+            if (not waiting and not asked) or time.time() > deadline:
+                return True
+            if not asked:
+                asked = True
+                import signal
+                try:
+                    os.kill(held["pid"], signal.SIGTERM)
+                except OSError:
+                    pass
+            time.sleep(0.1)
+    return False
 
 
 def end_stray_chrome(profile: Path):
@@ -6283,9 +6614,14 @@ def open_canvas(exe, profile, extra, downloads):
         raise
 
 
-def viewer_page(chrome, tab, js, folder, run_ref, doc):
-    """One marked document, open as a page of its own: its annotations and marked-up PDF, as viewer.js reports them."""
+VIEWER_S = 840          # how long a run collects marked documents. The helper waits longer for the file that holds them.
+
+
+def viewer_page(chrome, tab, js, folder, run_ref, doc, until):
+    """One marked document, open as a page of its own: its annotations and marked-up PDF, as viewer.js reports them.
+    viewer.js names its file after `run_ref`, so each document needs a `run_ref` of its own."""
     one = json.dumps({"run": run_ref, "docs": [doc]})
+    f = folder / f"easel-feedback-{run_ref}.json"
     tab.go("about:blank")
     tab.go(doc["url"] + "#easel=" + urllib.parse.quote(one))
     tab.wait_for(lambda w: bool(w) and "canvadocs" in urllib.parse.urlsplit(w[0]).netloc and w[1] == "complete", 60)
@@ -6300,25 +6636,18 @@ def viewer_page(chrome, tab, js, folder, run_ref, doc):
         chrome.wait(1.5)
     if not str(r).startswith(("STARTED", "RUNNING")):
         return {"key": doc.get("key"), "status": "the document viewer did not open"}
-    deadline = time.time() + 240
+    deadline = min(time.time() + 240, until)
     while time.time() < deadline:
         chrome.wait(0.5)
-        for f in folder.glob("easel-feedback-*.json"):
-            if str(f) in VIEWER_READ:
-                continue        # an earlier document's file that Windows would not let easel delete
-            try:
-                data = json.loads(f.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue        # Chrome is still writing it
-            VIEWER_READ.add(str(f))
-            remove_file(f)
-            got = dict((data.get("results") or [{}])[0])
-            got["key"] = doc.get("key")
-            return got
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue            # not saved yet, or Chrome is still writing it
+        remove_file(f)
+        got = dict((data.get("results") or [{}])[0])
+        got["key"] = doc.get("key")
+        return got
     return {"key": doc.get("key"), "status": "the document viewer saved nothing"}
-
-
-VIEWER_READ = set()     # feedback files already read in this run
 
 
 def viewer_pages(chrome, tab, run, downloads, feedback):
@@ -6332,10 +6661,25 @@ def viewer_pages(chrome, tab, run, downloads, feedback):
     except ValueError:
         return
     js = (HERE / "viewer.js").read_text(encoding="utf-8")
-    results = [viewer_page(chrome, tab, js, downloads, cfg.get("run") or run.id, doc) for doc in cfg.get("docs") or []]
+    results, gone, until = [], None, time.time() + VIEWER_S
+    for i, doc in enumerate(cfg.get("docs") or [], 1):
+        # One document that goes wrong costs the student that document only (Q52). The next update tries it again.
+        if gone or time.time() >= until:
+            results.append({"key": doc.get("key"), "status": "Chrome closed" if gone else "easel ran out of time"})
+            continue
+        try:
+            # One file name for each document. With one shared name, easel took each later file for the first one (Q50).
+            results.append(viewer_page(chrome, tab, js, downloads, f"{cfg.get('run') or run.id}-{i}", doc, until))
+        except (RuntimeError, TimeoutError):
+            results.append({"key": doc.get("key"), "status": "the document viewer gave no answer"})
+        except ChromeGone as e:
+            gone = e
+            results.append({"key": doc.get("key"), "status": "Chrome closed"})
     tmp = feedback / ".merged.tmp"
     write_text(tmp, json.dumps({"easel": "feedback", "run": run.id, "results": results}))
     os.replace(tmp, feedback / f"easel-feedback-{run.id}.json")
+    if gone:
+        raise gone
 
 
 def serve_in_thread(sargs, box, stop, dirs):
@@ -6447,7 +6791,7 @@ def run_in_chrome(args, ask, exe, extra, root, units):
             say(f"{state}. Nothing was read. Check the internet connection, then run easel again.")
             return 1
         say("Signed in to Canvas.")
-        sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=free_port(args.port), canvas=ORIGIN,
+        sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=args.port, canvas=ORIGIN,
                                       media=args.media, tidy=args.tidy, no_feedback=args.no_feedback, refresh_feedback=args.refresh_feedback,
                                       reset_edited=args.reset_edited, full=args.full, run=run.id)
         helper = threading.Thread(target=serve_in_thread, args=(sargs, box, stop, [feedback]), daemon=True)
@@ -6563,7 +6907,7 @@ def bookmark_run(args, ask, root):
     stop = threading.Event()
     stop.reason = ""
     box = {}
-    sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=free_port(args.port), canvas=ORIGIN,
+    sargs = types.SimpleNamespace(units=args.units, root=str(root), target=args.target, port=args.port, canvas=ORIGIN,
                                   media=args.media, tidy=args.tidy, no_feedback=args.no_feedback, refresh_feedback=args.refresh_feedback,
                                   reset_edited=args.reset_edited, full=args.full, run=run.id, bookmark=True)
     helper = threading.Thread(target=serve_in_thread, args=(sargs, box, stop, dirs), daemon=True)
@@ -6730,6 +7074,9 @@ def cmd_run(args):
         STATE.mkdir(parents=True, exist_ok=True)
         clear_old_staging()
         root, units = setup_run(args, ask=ask)
+        if unit_is_busy(root, args.units):
+            say(BUSY)
+            return 2
         print_plan(root, units, msg)
         if bookmark:
             code = bookmark_run(args, ask, root)

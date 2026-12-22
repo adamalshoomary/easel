@@ -28,7 +28,7 @@ jobs:
         run: |
           node -e "new Function(require('fs').readFileSync('easel/skills/easel/scripts/scrape.js','utf8').replace('__CFG__','{}'))"
           node -e "new Function('return ' + require('fs').readFileSync('easel/skills/easel/scripts/viewer.js','utf8').replace(/^\/\/.*$/gm, ''))"
-      - name: Install jsdom for the browser-script tests
+      - name: Install jsdom, and the Python that the extension carries
         run: npm install --no-audit --no-fund
         working-directory: easel/tests/browser
       # easel keeps a sign-in on Linux only with a desktop keyring, as a student's desktop has. The runner has none,
@@ -39,6 +39,14 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends dbus-daemon dbus-bin gnome-keyring libsecret-1-0
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # GitHub's Windows machines allow paths over 260 characters. A student's Windows does not, unless they changed it.
+      - name: Turn long paths off, as on a student's Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          Set-ItemProperty -Path $key -Name LongPathsEnabled -Value 0
+          if ((Get-ItemProperty -Path $key).LongPathsEnabled -ne 0) { throw 'Long paths are still on' }
       - name: Run the tests
         if: runner.os != 'Linux'
         run: python -m unittest discover -s easel/tests -v

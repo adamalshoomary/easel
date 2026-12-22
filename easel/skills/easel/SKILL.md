@@ -14,7 +14,7 @@ The easel command does the whole update. It reads Canvas in its own Chrome, with
 ## Terms
 
 - **Kit**: `${CLAUDE_SKILL_DIR}`. If that text appears unchanged, the kit is the folder that holds this file.
-- **EASEL**: the easel command. In every command below, write `"${EASEL_HOME:-$HOME/.easel}/bin/easel"` in place of `EASEL`, with the quotes.
+- **EASEL**: the easel command. In every command below, write `"${EASEL_HOME:-${USERPROFILE:-$HOME}/.easel}/bin/easel"` in place of `EASEL`, with the quotes. If your shell is PowerShell, write `& "$env:USERPROFILE\.easel\bin\easel.cmd"` instead.
 
 ## Values
 

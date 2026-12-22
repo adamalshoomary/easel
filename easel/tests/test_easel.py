@@ -24,7 +24,8 @@ import urllib.request
 from datetime import timedelta, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 SCRIPTS = ROOT / "skills" / "easel" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ["EASEL_NO_UPDATE"] = "1"
@@ -1597,6 +1598,192 @@ class TwoRuns(unittest.TestCase):
                 shutil.rmtree(d, ignore_errors=True)
 
 
+class SameUnitTwice(unittest.TestCase):
+    """Q54: two starts through Claude in Chrome on one unit wrote the same notes at the same moment."""
+
+    def setUp(self):
+        self.home, self.root = Path(tempfile.mkdtemp(prefix="easel-q54-home-")), Path(tempfile.mkdtemp(prefix="easel-q54-"))
+        self.env = dict(os.environ, EASEL_HOME=str(self.home), EASEL_NO_UPDATE="1")
+
+    def tearDown(self):
+        for f in (self.home / "locks").glob("*.json"):
+            try:
+                os.kill(json.loads(f.read_text(encoding="utf-8"))["pid"], signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(0.3)
+        for d in (self.home, self.root):
+            shutil.rmtree(str(d), ignore_errors=True)
+
+    def start(self, code):
+        p = subprocess.run([sys.executable, str(Path(easel.__file__)), "start", code, "--canvas", ORIGIN, "--root", str(self.root)],
+                           env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        run = re.search(r"^RUN: (\S+)", p.stdout, re.M)
+        return p.returncode, p.stdout, run and run.group(1)
+
+    def status(self, run):
+        return json.loads((self.home / "runs" / run / "status.json").read_text(encoding="utf-8"))
+
+    def ask(self, run, path, data=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.status(run)['port']}{path}", data=data, headers={"Origin": ORIGIN})
+        return urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+
+    def test_the_second_start_is_refused_and_the_first_finishes(self):
+        code, out, first = self.start("ABC101")
+        self.assertEqual(code, 0, out)
+        self.ask(first, f"/scrape.js?run={first}")
+        need = json.loads(self.ask(first, "/bundle?unit=ABC101", json.dumps(make_bundle()).encode()))["need"]
+        code, out, second = self.start("abc101")
+        self.assertEqual((code, second), (2, None))
+        self.assertIn("BUSY:", out)
+        code, out, other = self.start("XYZ200")
+        self.assertEqual(code, 0, out)               # another unit still starts
+        for fid in need:
+            self.ask(first, f"/file?unit=ABC101&id={fid}", PDF if fid == "601" else b"x" * 10)
+        self.ask(first, "/done?unit=ABC101", b"{}")
+        self.assertTrue(list(self.root.glob("ABC101*/INDEX.md")))
+
+    def test_a_start_that_no_canvas_tab_reached_gives_way(self):
+        _, out, first = self.start("ABC101")
+        self.assertEqual(self.status(first)["state"], "waiting", out)
+        code, out, second = self.start("ABC101")
+        self.assertEqual(code, 0, out)
+        self.assertNotEqual(first, second)
+
+
+class PortTaken(unittest.TestCase):
+    """Q51: a run opens its port in the same step that finds it free. Before, another run could take it in between."""
+
+    def test_a_run_finishes_on_the_next_port(self):
+        from unittest import mock
+        home, root = Path(tempfile.mkdtemp(prefix="easel-q51-home-")), Path(tempfile.mkdtemp(prefix="easel-q51-"))
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            first = min(s.getsockname()[1], 65000)
+        other, asked = [], []
+
+        class OtherRunFirst(easel.LocalHTTPServer):
+            """Another run opens the port at the last moment, just before this run does."""
+
+            def server_bind(self):
+                asked.append(self.server_address[1])
+                if not other:
+                    other.append(socket.socket())
+                    other[0].bind(("127.0.0.1", asked[0]))
+                    other[0].listen(1)
+                super().server_bind()
+        args = types.SimpleNamespace(units=["ABC101"], root=str(root), target=None, port=first, canvas=ORIGIN, media=False, tidy=False,
+                                     no_feedback=False, refresh_feedback=False, reset_edited=False, full=False, run="q51")
+        box = {}
+        helper = threading.Thread(target=easel.serve_in_thread, args=(args, box, threading.Event(), []), daemon=True)
+        try:
+            with mock.patch.object(easel, "LocalHTTPServer", OtherRunFirst), mock.patch.object(easel, "STATE", home):
+                helper.start()
+                deadline = time.time() + 30
+                while "srv" not in box and helper.is_alive() and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("srv", box, box.get("error"))
+                port = box["srv"].port
+                self.assertEqual(asked[0], first)
+                self.assertEqual(port, asked[-1])
+                self.assertGreater(port, first)
+                self.assertEqual(easel.Run("q51").status()["port"], port)      # the loader and `start` read this one
+                at = f"http://127.0.0.1:{port}"
+
+                def ask(path, data=None):
+                    req = urllib.request.Request(at + path, data=data, headers={"Origin": ORIGIN})
+                    return urllib.request.urlopen(req, timeout=30).read().decode("utf-8")
+                self.assertIn(f'"server": "{at}"', ask("/scrape.js?run=q51"))   # the browser script sends its data here
+                for fid in json.loads(ask("/bundle?unit=ABC101", json.dumps(make_bundle()).encode()))["need"]:
+                    ask(f"/file?unit=ABC101&id={fid}", PDF if fid == "601" else b"x" * 10)
+                ask("/done?unit=ABC101", b"{}")
+                ask("/all_done", json.dumps({"viewer": []}).encode())
+                helper.join(timeout=30)
+                self.assertFalse(helper.is_alive())
+                self.assertIn("1 of 1 unit updated", easel.Run("q51").status()["summary"])
+        finally:
+            for s in other:
+                s.close()
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_runs_that_start_together_get_a_port_each(self):
+        home = Path(tempfile.mkdtemp(prefix="easel-q51-home-"))
+        roots = [Path(tempfile.mkdtemp(prefix="easel-q51-")) for _ in range(4)]
+        env = dict(os.environ, EASEL_HOME=str(home), EASEL_NO_UPDATE="1")
+        try:
+            runs = [subprocess.Popen([sys.executable, str(SCRIPTS / "easel.py"), "start", "ABC101", "--root", str(r), "--canvas", ORIGIN, "--no-update"],
+                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, encoding="utf-8") for r in roots]
+            seen = {}
+            for out in [p.communicate(timeout=90)[0] for p in runs]:
+                self.assertIn("RUN: ", out, out)
+                seen[int(out.split("const P=")[1].split(",")[0])] = next(x[5:] for x in out.splitlines() if x.startswith("RUN: "))
+            self.assertEqual(len(seen), 4, seen)
+            for port, run_id in seen.items():       # each loader reaches its own run
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/scrape.js?run={run_id}", headers={"Origin": ORIGIN})
+                self.assertIn(f'"run": "{run_id}"', urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
+        finally:
+            for status in (home / "runs").glob("*/status.json"):
+                try:
+                    os.kill(json.loads(status.read_text(encoding="utf-8"))["pid"], signal.SIGTERM)
+                except (OSError, ValueError, KeyError):
+                    pass
+            for d in roots + [home]:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def test_two_runs_save_the_settings_at_once(self):
+        """Both wrote config.json.easel-tmp, so the first run moved it away and the second one stopped."""
+        from unittest import mock
+        home = Path(tempfile.mkdtemp(prefix="easel-q51-home-"))
+        real, calls = easel.replace_file, []
+
+        def other_run_first(src, dst, seconds=3):
+            if not calls:
+                calls.append(1)
+                subprocess.run([sys.executable, "-c", "import easel; easel.save_config({'canvas': 'other'})"], cwd=str(SCRIPTS),
+                               env=dict(os.environ, EASEL_HOME=str(home)), check=True, timeout=60)
+            real(src, dst, seconds)
+        try:
+            with mock.patch.object(easel, "STATE", home), mock.patch.object(easel, "replace_file", other_run_first):
+                easel.save_config({"canvas": "this"})
+            self.assertEqual([p.name for p in home.iterdir()], ["config.json"])
+            self.assertEqual(json.loads((home / "config.json").read_text(encoding="utf-8")), {"canvas": "this"})
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    def test_one_port_opens_once(self):
+        """Python's own servers open a port that is in use on Windows, and a request then reaches either program."""
+        a = easel.LocalHTTPServer(("127.0.0.1", 0), easel.BaseHTTPRequestHandler)
+        try:
+            with self.assertRaises(OSError):
+                easel.LocalHTTPServer(("127.0.0.1", a.server_port), easel.BaseHTTPRequestHandler)
+        finally:
+            a.server_close()
+
+
+class LongWindowsPaths(unittest.TestCase):
+    """Q38: with long paths off, Windows reads a path of 260 characters as missing. easel then downloaded a file again on
+    every run, and wrote a note without the text under My notes."""
+
+    def test_notes_past_the_limit(self):
+        """The same tests again, 200 characters deep, with every file call held to the Windows limit."""
+        names = ["test_easel.LastUpdate", "test_easel.StoppedNotes", "test_easel.KeptNotes", "test_easel.LockedFiles", "test_q35.Q35"]
+        r = subprocess.run([sys.executable, str(HERE / "short_paths.py"), *names], capture_output=True, universal_newlines=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr[-6000:])
+        self.assertNotIn("easel.py:", r.stdout)         # no file call of easel's own went past the limit
+
+    def test_the_long_form(self):
+        import ntpath
+        from unittest import mock
+        with mock.patch.object(easel.os, "path", ntpath):
+            for plain, long in ((r"C:\Users\Zo\Uni/3 Weeks\..\Files", r"\\?\C:\Users\Zo\Uni\Files"),
+                                (r"\\uni.example.edu\home\n1\Uni", r"\\?\UNC\uni.example.edu\home\n1\Uni")):   # a network drive
+                self.assertEqual(easel.long_form(plain), long)
+                self.assertEqual(easel.long_form(long), long)
+                self.assertEqual(easel.plain_form(long), ntpath.normpath(plain))
+                self.assertEqual(easel.plain_form(plain), plain)
+
+
 # ---------------------------------------------------------------- Q24
 DASHBOARD = b'<!DOCTYPE html>\n<html dir="ltr" lang="en-GB">\n<head><title>Dashboard</title></head>\n<body>' + b"Dashboard " * 4000 + b"</body></html>\n"
 UNLOCK = (easel.NOW + timedelta(days=4)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2776,6 +2963,50 @@ class Command(unittest.TestCase):
             self.assertFalse(easel.interactive(types.SimpleNamespace(agent=False)), "an agent wins over the terminal")
         self.assertIn('[ -t 0 ] && [ -t 1 ]; then EASEL_TERMINAL=1', easel.LAUNCHER_SH)
 
+    @unittest.skipIf(os.name == "nt", "a made-up cygpath stands in for Git Bash")
+    def test_git_bash_with_another_home(self):
+        """A university points HOME at a network drive. Git Bash then looked for easel there and did not find it (Q38)."""
+        tools, drive = self.home / "tools", self.home / "network drive"
+        tools.mkdir()
+        drive.mkdir()
+        (tools / "cygpath").write_text('#!/bin/sh\nprintf "%s\\n" "$2" | sed "s,^X:,,"\n', encoding="utf-8")
+        (tools / "cygpath").chmod(0o755)
+        env = dict(HOME=str(drive), USERPROFILE="X:" + str(self.home), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        self.helper("version")
+        r = self.easel_command("version", **env)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, easel.VERSION), r.stderr)
+        shutil.rmtree(self.kit)
+        r = subprocess.run(["sh", str(ROOT / "install.sh")], env=self.env(EASEL_PATH="no", **env), capture_output=True, text=True,
+                           encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.home))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.kit / "scripts" / "easel.py").is_file())
+        self.assertEqual(list(drive.iterdir()), [], "nothing on the network drive")
+
+    def test_a_command_path_with_a_space(self):
+        """Some drives keep no short names. The printed command must work in cmd.exe and in PowerShell (Q38)."""
+        self.assertEqual(easel.as_typed("easel"), "easel")
+        self.assertEqual(easel.as_typed(r"C:\Users\JANEDO~1\easel.cmd"), r"C:\Users\JANEDO~1\easel.cmd")
+        self.assertEqual(easel.as_typed("/Users/Jane Doe/.easel/bin/easel"), '"/Users/Jane Doe/.easel/bin/easel"')
+        line = easel.as_typed(r"C:\Users\Jane Doe\easel.cmd")
+        self.assertEqual(line, r'cmd /c "C:\Users\Jane Doe\easel.cmd"')
+        if os.name == "nt":
+            d = self.home / "Jane Doe"
+            d.mkdir()
+            (d / "easel.cmd").write_text("@echo off\r\necho got %1 %2\r\nexit /b 3\r\n", encoding="ascii")
+            line = easel.as_typed(str(d / "easel.cmd")) + " signin --agent"
+            for shell in (["powershell", "-NoProfile", "-Command", line + "; exit $LASTEXITCODE"], "cmd /c " + line):
+                r = subprocess.run(shell, capture_output=True, text=True, timeout=60)
+                self.assertEqual((r.returncode, r.stdout.strip()), (3, "got signin --agent"), str(shell) + r.stderr)
+
+    def test_captured_output_on_windows(self):
+        """Windows PowerShell 5.1 shows a captured "…" as three wrong letters (Q38)."""
+        import io
+        from unittest import mock
+        for system, want in (("nt", "Report on a long...\n"), ("posix", "Report on a long…\n")):
+            with mock.patch.object(sys, "stdout", io.StringIO()) as out, mock.patch.object(easel.os, "name", system):
+                easel.say("Report on a long…")
+                self.assertEqual(out.getvalue(), want)
+
     def test_no_means_no_question_again(self):
         r = self.helper("install", "--path", "no")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -3145,6 +3376,108 @@ class Release510(unittest.TestCase):
         finally:
             easel.STATE = real
             shutil.rmtree(d, ignore_errors=True)
+
+    def test_each_marked_document_is_collected(self):
+        """Each document's file had the same name, so easel read the first and waited 4 minutes for each later one (5.1.2)."""
+        d = Path(tempfile.mkdtemp(prefix="easel-512-"))
+        downloads, feedback = d / "downloads", d / "feedback"
+        docs = [{"key": f"k{i}", "url": f"https://canvadocs.example.com/{i}"} for i in range(1, 12)]
+        start = "https://canvadocs.example.com/1#easel=" + urllib.parse.quote(json.dumps({"run": "r1", "docs": docs}))
+
+        class FakeChrome:
+            waits = 0
+
+            def wait(self, seconds):
+                self.waits += 1
+                if self.waits > 100:
+                    raise AssertionError("easel still waits for a document that Chrome saved")
+
+        class FakeTab:
+            url = start
+
+            def go(self, url):
+                self.url = url
+
+            def wait_for(self, test, seconds):
+                w = [self.url, "complete"]
+                return w if test(w) else None
+
+            def js(self, script):
+                """What viewer.js does: one file, named after the run in the address."""
+                cfg = json.loads(urllib.parse.unquote(self.url.split("#easel=", 1)[1]))
+                results = [{"key": x["key"], "status": "ok", "pdf": x["key"]} for x in cfg["docs"]]
+                (downloads / f"easel-feedback-{cfg['run']}.json").write_text(json.dumps({"results": results}), encoding="utf-8")
+                return "STARTED"
+        try:
+            downloads.mkdir()
+            feedback.mkdir()
+            easel.viewer_pages(FakeChrome(), FakeTab(), types.SimpleNamespace(id="r1"), downloads, feedback)
+            got = json.loads((feedback / "easel-feedback-r1.json").read_text(encoding="utf-8"))["results"]
+            self.assertEqual([(x["key"], x.get("pdf")) for x in got], [(x["key"], x["key"]) for x in docs])
+            self.assertEqual(list(downloads.iterdir()), [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def viewer_run(self, how):
+        """Collect six marked documents on a clock that easel's waits move. `how` names the ones that go wrong."""
+        from unittest import mock
+        d = Path(tempfile.mkdtemp(prefix="easel-q52-"))
+        downloads, feedback = d / "downloads", d / "feedback"
+        docs = [{"key": f"k{i}", "url": f"https://canvadocs.example.com/{i}"} for i in range(1, 7)]
+        start = "https://canvadocs.example.com/1#easel=" + urllib.parse.quote(json.dumps({"run": "r1", "docs": docs}))
+        clock = [1000.0]
+
+        class FakeChrome:
+            def wait(self, seconds):
+                clock[0] += seconds
+
+        class FakeTab:
+            url = start
+
+            def go(self, url):
+                self.url = url
+
+            def wait_for(self, test, seconds):
+                w = [self.url, "complete"]
+                return w if test(w) else None
+
+            def js(self, script):
+                cfg = json.loads(urllib.parse.unquote(self.url.split("#easel=", 1)[1]))
+                key = cfg["docs"][0]["key"]
+                fault = how.get(key)
+                if isinstance(fault, Exception):
+                    clock[0] += 60
+                    raise fault
+                if fault != "never saves":
+                    (downloads / f"easel-feedback-{cfg['run']}.json").write_text(json.dumps({"results": [{"key": key, "status": "ok", "pdf": key}]}), encoding="utf-8")
+                return "STARTED"
+        gone = None
+        try:
+            downloads.mkdir()
+            feedback.mkdir()
+            with mock.patch.object(easel.time, "time", lambda: clock[0]):
+                try:
+                    easel.viewer_pages(FakeChrome(), FakeTab(), types.SimpleNamespace(id="r1"), downloads, feedback)
+                except easel.ChromeGone as e:
+                    gone = e
+            got = json.loads((feedback / "easel-feedback-r1.json").read_text(encoding="utf-8"))["results"]
+            self.assertEqual([x["key"] for x in got], [x["key"] for x in docs])
+            return {x["key"] for x in got if x["status"] == "ok"}, clock[0] - 1000, gone
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_one_bad_document_costs_that_document_only(self):
+        """Q52: Chrome's silence on one marked document, or a document that never saved, cost the student all the others."""
+        never = "never saves"
+        ok, seconds, _ = self.viewer_run({"k1": TimeoutError("no answer"), "k2": never, "k3": never, "k5": never})
+        self.assertEqual(ok, {"k4", "k6"})
+        self.assertLess(seconds, easel.VIEWER_S + 300)          # the helper still waits for the file
+        ok, seconds, _ = self.viewer_run({k: never for k in ("k2", "k3", "k4", "k5", "k6")})
+        self.assertEqual(ok, {"k1"})
+        self.assertLess(seconds, easel.VIEWER_S + 60)
+        ok, _, gone = self.viewer_run({"k3": easel.ChromeGone("Chrome closed")})
+        self.assertEqual(ok, {"k1", "k2"})
+        self.assertIsNotNone(gone, "the run still learns that Chrome closed")
 
     def test_a_missing_file_counts_as_removed(self):
         d = Path(tempfile.mkdtemp(prefix="easel-510-"))
