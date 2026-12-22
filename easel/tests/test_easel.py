@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -3099,6 +3100,50 @@ class Release510(unittest.TestCase):
             self.assertFalse(src.exists())
             self.assertEqual(sorted(p.name for p in d.iterdir()), ["Week 1 slides.pdf"])
         finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_threads_share_one_status_file(self):
+        """The browser's first request and the run wrote the status at the same time. On Windows the run then hung (5.1.1)."""
+        d = Path(tempfile.mkdtemp(prefix="easel-511-"))
+        real, easel.STATE = easel.STATE, d
+        try:
+            run, failed = easel.Run("r1"), []
+
+            def write(i):
+                try:
+                    for j in range(5):
+                        run.set(**{f"k{i}_{j}": i})
+                except Exception as e:
+                    failed.append(repr(e))
+            threads = [threading.Thread(target=write, args=(i,)) for i in range(8)]
+            for x in threads:
+                x.start()
+            for x in threads:
+                x.join()
+            self.assertEqual(failed, [])
+            self.assertEqual(len(run.status()), 40)
+        finally:
+            easel.STATE = real
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_helper_is_waiting_before_it_answers(self):
+        """The status says "waiting" before the browser can ask, so "running" is never overwritten (5.1.1)."""
+        d = Path(tempfile.mkdtemp(prefix="easel-511-"))
+        real, easel.STATE = easel.STATE, d
+        stop, seen = threading.Event(), []
+
+        def ready(srv):
+            seen.append(srv.run.status().get("state"))
+            stop.set()
+        try:
+            with socket.create_server(("127.0.0.1", 0)) as s:
+                port = s.getsockname()[1]
+            args = types.SimpleNamespace(root=str(d), units=["EAS101"], target=None, canvas="https://canvas.example.edu", media=False, tidy=False,
+                                         no_feedback=True, refresh_feedback=False, reset_edited=False, full=False, run="r2", port=port)
+            easel.serve(args, ready=ready, stop=stop)
+            self.assertEqual(seen, ["waiting"])
+        finally:
+            easel.STATE = real
             shutil.rmtree(d, ignore_errors=True)
 
     def test_a_missing_file_counts_as_removed(self):

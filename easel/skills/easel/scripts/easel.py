@@ -384,8 +384,17 @@ def replace_file(src, dst, seconds=3):
 def write_text(p: Path, text: str):
     Path(lp(p.parent)).mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".easel-tmp")
-    with open(lp(tmp), "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    deadline = time.time() + 3
+    while True:
+        try:
+            with open(lp(tmp), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            break
+        except PermissionError:
+            # Windows refuses for a moment while antivirus or another easel holds the file (5.1.1).
+            if os.name != "nt" or time.time() > deadline:
+                raise
+            time.sleep(0.1)
     replace_file(tmp, p)
 
 
@@ -4284,6 +4293,7 @@ class Run:
         self.id = run_id
         self.dir = STATE / "runs" / run_id
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()       # the server's threads and the run itself write one status file (5.1.1)
 
     def status(self):
         try:
@@ -4292,10 +4302,11 @@ class Run:
             return {}
 
     def set(self, **kw):
-        st = self.status()
-        st.update(kw)
-        write_text(self.dir / "status.json", json.dumps(st, indent=1, ensure_ascii=False))
-        return st
+        with self.lock:
+            st = self.status()
+            st.update(kw)
+            write_text(self.dir / "status.json", json.dumps(st, indent=1, ensure_ascii=False))
+            return st
 
 
 class Server:
@@ -4541,11 +4552,12 @@ def serve(args, ready=None, stop=None, feedback_dirs=None):
     run = Run(args.run)
     srv = Server(units, args.port, run, bookmark=getattr(args, "bookmark", False))
     httpd = LocalHTTPServer(("127.0.0.1", args.port), srv.handler())
+    # Write "waiting" before the first request can come: a late one overwrote "running", or stopped the run on Windows (5.1.1).
+    started = time.time()
+    run.set(state="waiting", port=args.port, started=started, pid=os.getpid())
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     if ready:
         ready(srv)
-    started = time.time()
-    run.set(state="waiting", port=args.port, started=started, pid=os.getpid())
     stopped = lambda: stop is not None and stop.is_set()
     while not srv.all_done.wait(2 if stop is None else 0.5):
         if stopped():
