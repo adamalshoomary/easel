@@ -45,6 +45,7 @@ def _zip(parts):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         for name, data in parts:
             info = zipfile.ZipInfo(name, date_time=(2026, 7, 1, 9, 0, 0))
+            info.create_system = 3      # Python writes 0 on Windows and 3 elsewhere
             info.external_attr = 0o644 << 16
             z.writestr(info, data)
     return buf.getvalue()

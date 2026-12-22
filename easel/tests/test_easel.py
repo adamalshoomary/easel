@@ -2180,7 +2180,7 @@ class SavedSignIn(unittest.TestCase):
                     gone = True
                     break
                 time.sleep(0.2)
-            self.assertTrue(gone, "Chrome %d still runs after its program ended" % pid)
+            self.assertTrue(gone, "Chrome %d still runs after its program ended: %s" % (pid, "" if os.name == "nt" else process_line(pid)))
         finally:
             easel.set_origin(ORIGIN)
             site.close()
@@ -2655,11 +2655,14 @@ def pid_alive(pid):
     if os.name == "nt":
         out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True).stdout
         return str(pid) in out
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    # An ended program whose parent has not collected it yet (state Z) still answers a signal. It no longer runs.
+    state = process_line(pid)
+    return bool(state) and not state.startswith("Z")
+
+
+def process_line(pid):
+    """The state, parent and command of a process on macOS and Linux, or an empty text when it is gone."""
+    return subprocess.run(["ps", "-ww", "-o", "stat=,ppid=,command=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
 
 
 
