@@ -1124,7 +1124,16 @@ class EditedStaysEdited(unittest.TestCase):
 PAGE_BASE = f"{ORIGIN}/courses/9/pages/"
 
 
-def as_full_read(b, at="2026-10-19T00:00:00Z"):
+def utc_stamp(when):
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Q36: the full-read times sit a few hours before the test run. A fixed date made a run more than a day later read in full.
+FULL_READ_AT = utc_stamp(easel.NOW - timedelta(hours=2))
+LATER_FULL_READ_AT = utc_stamp(easel.NOW - timedelta(hours=1))
+
+
+def as_full_read(b, at=FULL_READ_AT):
     """The bundle the Q23 browser sends from a full read: a time for each page, the texts' links and word counts."""
     b = copy.deepcopy(b)
     welcome = b["modules"][0]["items"][0]
@@ -1211,7 +1220,7 @@ class RepeatRuns(unittest.TestCase):
         b["assignments"][1]["submission"] = {"id": 7002, "workflow_state": "graded", "attempt": 1, "submitted_at": "2026-10-10T00:00:00Z",
                                              "graded_at": "2026-10-19T04:00:00Z", "posted_at": "2026-10-19T04:00:00Z", "score": 30, "grade": "30",
                                              "files": [], "comments": []}
-        b = as_full_read(b, at="2026-10-19T06:00:00Z")
+        b = as_full_read(b, at=LATER_FULL_READ_AT)
         return b
 
     def test_unchanged_pages_come_from_the_last_run_with_the_same_notes(self):
@@ -1240,7 +1249,7 @@ class RepeatRuns(unittest.TestCase):
         self.assertIn("Week 02 - More.md", uf.result["written"])
         self.assertTrue(any(w.startswith("Assignment 2") for w in uf.result["written"]), uf.result["written"])
         self.assertEqual(uf.bundle["check"]["reused"], {"page": 2, "transcript": 1})
-        self.assertEqual(uf.bundle["check"]["full_read_at"], "2026-10-19T00:00:00Z")
+        self.assertEqual(uf.bundle["check"]["full_read_at"], FULL_READ_AT)
         self.assertEqual(uf.bundle["coverage"]["words"], ub.bundle["coverage"]["words"])
         self.assertIn("from the last run, unchanged on Canvas: 2 pages, 1 subtitle track", uf.report)
         # the saved data is whole again, so the next run starts from complete texts
@@ -1295,7 +1304,7 @@ class RepeatRuns(unittest.TestCase):
             return easel.summary_text(Srv, 12)
         first = summary(u2).split("\n")[0]
         self.assertEqual(first, f"easel {easel.VERSION}: 1 of 1 unit updated in 12 s, checked by last-changed times, last full read "
-                                f"{easel.fmt_dt('2026-10-19T00:00:00Z')}.")
+                                f"{easel.fmt_dt(FULL_READ_AT)}.")
         self.assertTrue(summary(u1).split("\n")[0].endswith("updated in 12 s, full read."))
         u2.code = "XYZ202"                                           # two units, one read in full
         mixed = summary(u1, u2).split("\n")
@@ -1951,7 +1960,7 @@ class FakeCanvas:
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
                     self.wfile.write(b"<html><body>Dashboard</body></html>")
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd = easel.LocalHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.origin = "http://127.0.0.1:%d" % self.httpd.server_port
 
@@ -2651,6 +2660,115 @@ def pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+
+class Release510(unittest.TestCase):
+    """Faults found on 2026-11-05 in 5.0.0: CI on three systems and a Windows sign-in."""
+
+    def test_a_microsoft_sign_in_error_is_spotted(self):
+        class FakeTab:
+            def __init__(self, text):
+                self.text = text
+
+            def js(self, expression, timeout=60):
+                return self.text
+        ms = "https://login.microsoftonline.com/dc0b52a3/oauth2/v2.0/authorize?client_id=1"
+        error = FakeTab("Sign in\nAADSTS50020: User account 'student@eq.edu.au' from identity provider does not exist in tenant.")
+        self.assertTrue(easel.sign_in_error(error, [ms, "complete"]))
+        self.assertFalse(easel.sign_in_error(error, [ms, "loading"]), "a page that still loads")
+        self.assertFalse(easel.sign_in_error(FakeTab("Sign in\nusername@qut.edu.au\nNext"), [ms, "complete"]))
+        self.assertFalse(easel.sign_in_error(error, ["https://canvas.example.edu/courses", "complete"]), "a Canvas page")
+        self.assertFalse(easel.sign_in_error(error, None))
+        self.assertIn("Use another account", easel.WRONG_ACCOUNT)
+
+    def test_the_guide_names_the_site_and_the_account(self):
+        old = easel.ORIGIN
+        try:
+            easel.set_origin("https://canvas.qut.edu.au")
+            text = easel.signin_guide()
+        finally:
+            easel.ORIGIN = old
+        self.assertIn("canvas.qut.edu.au", text)
+        self.assertIn("university account", text)
+        self.assertIn("Use another account", text)
+
+    def test_a_no_to_the_bookmark_reads_nothing(self):
+        old = easel.ask_line
+        try:
+            easel.ask_line = lambda q: "n"
+            self.assertEqual(easel.offer_bookmark(None, None), 3)
+            easel.ask_line = lambda q: None            # nobody at the terminal
+            self.assertEqual(easel.offer_bookmark(None, None), 3)
+        finally:
+            easel.ask_line = old
+
+    def test_a_site_with_a_port_keeps_its_data_in_a_windows_folder_name(self):
+        old = easel.ORIGIN
+        try:
+            easel.set_origin("http://127.0.0.1:58689")
+            folder = easel.bundle_path("ABC101").parent.name
+        finally:
+            easel.ORIGIN = old
+        self.assertEqual(folder, "127.0.0.1_58689")
+        self.assertFalse(set(folder) & set('<>:"/\\|?*'))
+
+    def test_the_windows_command_passes_the_helper_exit_code(self):
+        cmd = easel.LAUNCHER_CMD
+        runs = [line for line in cmd.splitlines() if '"%EASEL_HELPER%" %*' in line]
+        self.assertEqual(len(runs), 4)
+        for line in runs:
+            self.assertTrue(line.endswith("& goto done"), line)
+        self.assertIn(":done\nexit /b %ERRORLEVEL%\n", cmd)
+        self.assertNotIn("& exit /b\n", cmd)
+
+    def test_the_helper_starts_without_a_name_lookup(self):
+        real = socket.getfqdn
+
+        def no_lookup(name=""):
+            raise AssertionError("getfqdn was called")
+        socket.getfqdn = no_lookup
+        try:
+            srv = easel.LocalHTTPServer(("127.0.0.1", 0), easel.BaseHTTPRequestHandler)
+            self.assertEqual(srv.server_name, "127.0.0.1")
+            srv.server_close()
+        finally:
+            socket.getfqdn = real
+
+    def test_a_file_moves_to_another_drive(self):
+        d = Path(tempfile.mkdtemp(prefix="easel-510-"))
+        try:
+            src, dst = d / "new.pdf", d / "Week 1 slides.pdf"
+            src.write_bytes(b"new")
+            dst.write_bytes(b"old")
+            real, calls = os.replace, []
+
+            def other_drive(a, b):
+                calls.append(a)
+                if len(calls) == 1:
+                    raise OSError(18, "Invalid cross-device link")     # EXDEV, as WinError 17 is on Windows
+                return real(a, b)
+            easel.os.replace = other_drive
+            try:
+                easel.replace_file(src, dst)
+            finally:
+                easel.os.replace = real
+            self.assertEqual(dst.read_bytes(), b"new")
+            self.assertFalse(src.exists())
+            self.assertEqual(sorted(p.name for p in d.iterdir()), ["Week 1 slides.pdf"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_a_missing_file_counts_as_removed(self):
+        d = Path(tempfile.mkdtemp(prefix="easel-510-"))
+        try:
+            f = d / "easel-feedback-1.json"
+            f.write_text("{}", encoding="utf-8")
+            self.assertTrue(easel.remove_file(f))
+            self.assertTrue(easel.remove_file(f))
+            self.assertFalse(f.exists())
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

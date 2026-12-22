@@ -77,13 +77,14 @@ If the output has a line that starts with `easel` and a version number, then a c
 
 easel keeps its own Canvas sign-in in a Chrome profile on this computer. The first run needs the user to sign in once.
 
-1. Tell the user: "easel opens a Chrome window on Canvas. Sign in there once, and easel keeps the sign-in for later runs. To keep no sign-in, close the window."
+1. Tell the user: "easel opens a Chrome window on Canvas. Sign in there once with your university account, and easel keeps the sign-in for later runs. If the page offers another account, such as a school, work or government account, choose Use another account and type your university email. To keep no sign-in, close the window."
 2. Run `EASEL signin --agent --canvas "<CANVAS URL>"` with a Bash timeout of 600000. Leave out `--canvas` if you do not have the address.
 3. If the output contains `Signed in to Canvas`, go back to step 2.
-4. Otherwise, ask the user with `AskUserQuestion`: "The sign-in window closed. How should easel read Canvas?" Offer these options:
+4. If the output says that the sign-in page shows a Microsoft error, tell the user that line in plain words.
+5. Otherwise, ask the user with `AskUserQuestion`: "The sign-in window closed. How should easel read Canvas?" Offer these options:
    - "Sign in again": easel keeps a sign-in for later runs. Go back to item 2.
-   - "Use a bookmark": easel keeps no sign-in, and each run takes one click in Chrome. Go to "Set up the bookmark".
-5. Never type a password, a code or any account detail for the user.
+   - "Use a bookmark": easel uses the user's everyday Chrome and keeps no sign-in. Each run takes one click in Chrome. Go to "Set up the bookmark".
+6. Never type a password, a code or any account detail for the user.
 
 ## Set up the bookmark
 
@@ -96,7 +97,7 @@ easel keeps its own Canvas sign-in in a Chrome profile on this computer. The fir
 ## If Python is missing
 
 - macOS: run `xcode-select --install`. Tell the user: "A window asks to install the command line developer tools. Click **Install**. It takes about five minutes." Every 60 seconds, run `python3 --version`, up to 15 times.
-- Windows: ask the user with `AskUserQuestion`: "easel needs Python. Install it now? About 30 MB, no admin rights needed." If the user agrees, run `winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements`. Then use `py -3` as PY.
+- Windows: ask the user with `AskUserQuestion`: "easel needs Python. Install it now? About 30 MB, no admin rights needed." If the user agrees, run `winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements`. Your shell does not see the new Python by name until the agent restarts. Use `"$LOCALAPPDATA/Programs/Python/Python312/python.exe"` as PY, with the quotes. If that fails, ask the user to restart the agent, then start this skill again.
 - Linux: tell the user to run `sudo apt install python3`, or the command for their package manager. Wait for the user to say that it is done.
 
 Then go back to step 1, item 5.

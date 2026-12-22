@@ -39,7 +39,7 @@ On Windows, in PowerShell:
 irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex
 ```
 
-The installer asks once whether to add easel to your command path. Say yes, then open a new terminal. If Python is missing, the installer says how to get it and changes nothing.
+The installer asks once whether to add easel to your command path. Say yes, then open a new terminal. If Python is missing, the Windows installer offers to install it for you. On macOS and Linux, the installer says how to get it and changes nothing.
 
 <details>
 <summary>Other ways to install</summary>
@@ -126,8 +126,8 @@ If a user asks you to install easel from this page, follow these steps.
 
 1. Ask the user whether easel may add its folder to the command path, so that they can type `easel` in any terminal.
 2. On macOS or Linux, run `curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | EASEL_PATH=yes sh`. Write `EASEL_PATH=no` if the user said no.
-3. On Windows, run `powershell -NoProfile -Command "$env:EASEL_PATH='yes'; irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex"`. Write `'no'` if the user said no.
-4. If the installer says that Python is missing, tell the user the line that it prints. Run the installer again when the user says that Python is installed.
+3. On Windows, in Git Bash (Claude Code), run `EASEL_PATH=yes powershell -NoProfile -Command "irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex"`. In PowerShell (Codex), run `$env:EASEL_PATH='yes'; irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex`. Write `no` in place of `yes` if the user said no.
+4. If the installer says that Python is missing, tell the user the line that it prints. On Windows, ask the user whether the installer may install Python for them. If the user agrees, run the Windows command again with `EASEL_PYTHON=yes` set the same way as `EASEL_PATH`. Elsewhere, run the installer again when the user says that Python is installed.
 5. Tell the user to open a new terminal and type `easel` with their unit codes, for example `easel IFB201 IFB220`. In Claude Code, they can open a new chat in their notes folder and type `/easel IFB201 IFB220`. In Codex, they type `$easel IFB201 IFB220`. In Antigravity CLI, they start `agy` in their home folder and type `/easel IFB201 IFB220`.
 
 Do not run easel in the chat where you installed easel. In that chat, Claude Code's safety check can stop easel's browser step.

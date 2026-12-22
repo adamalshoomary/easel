@@ -18,6 +18,15 @@ import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+
+class QuickHTTPServer(ThreadingHTTPServer):
+    """No name lookup at bind: on GitHub's macOS machines it took over 10 s."""
+
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 UNIT = "EAS101"
 CID = 40123
 NAME = "EAS101_26se2 Study Methods"
@@ -318,7 +327,7 @@ class FakeCanvas:
             def do_POST(self):
                 site.answer(self, "POST")
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), H)
+        self.httpd = QuickHTTPServer(("127.0.0.1", port), H)
         self.httpd.daemon_threads = True
         self.origin = "http://127.0.0.1:%d" % self.httpd.server_port
         self.data = answers(self.origin)
