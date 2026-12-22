@@ -1,0 +1,223 @@
+"""Q57: the Chrome extension on the fictional Canvas, in a Chrome of its own. CI runs it on macOS, Windows and Linux.
+
+The page is used by clicks. Two parts of a student's first use cannot run here: Chrome's own permission window, and its
+folder window. The test copy holds the permission from the start, and the folder is in Chrome's private storage.
+
+The extension carries Python for the browser. `npm install` in easel/tests/browser puts it there. Without it, or without
+Google Chrome, the test is skipped, unless EASEL_NEED_CHROME is set, as in CI.
+"""
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import extension_lab as lab
+import fake_canvas
+import test_whole_command as whole
+
+easel = lab.easel
+PYODIDE = Path(os.environ.get("EASEL_PYODIDE") or lab.HERE / "browser" / "node_modules" / "pyodide")
+WEEK1, WEEK2 = "3 Weeks/Week 01 - Getting started.md", "3 Weeks/Week 02 - Taking notes.md"
+PAGE1 = f"/api/v1/courses/{fake_canvas.CID}/pages/01-|-welcome-to-eas101"
+HISTORY = ("INDEX.md",)          # it holds one line for each run
+
+
+class Extension(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        for missing, what in ((not easel.find_chrome(), "Google Chrome is not installed"), (not (PYODIDE / "pyodide.mjs").exists(), "pyodide is not in easel/tests/browser: run npm install there")):
+            if missing:
+                if os.environ.get("EASEL_NEED_CHROME"):
+                    self.fail(what + ", and EASEL_NEED_CHROME is set")
+                self.skipTest(what)
+        env = mock.patch.dict(os.environ, {"TZ": "UTC0"})       # the notes show times in the computer's time zone
+        env.start()
+        self.addCleanup(env.stop)
+        self.top = Path(tempfile.mkdtemp(prefix="easel-q57-"))
+        self.addCleanup(shutil.rmtree, self.top, True)
+        self.site = fake_canvas.FakeCanvas()
+        self.addCleanup(self.site.close)
+        self.lab = None
+        self.addCleanup(self.end)
+
+    def end(self):
+        if self.lab:
+            self.lab.c.close()
+            self.lab = None
+
+    def begin(self, **kw):
+        ext = self.top / "extension"
+        if not ext.exists():
+            lab.build(ext, PYODIDE, **kw)
+        self.lab = lab.Lab(ext, self.top / "chrome")
+        return self.lab
+
+    # ---- the page
+    def view(self):
+        try:
+            return self.lab.js(self.page, "[...document.querySelectorAll('section')].filter(s=>!s.hidden).map(s=>s.id).join()") or ""
+        except RuntimeError:
+            return ""           # the page is loading
+
+    def until(self, part, limit=90):
+        end = time.time() + limit
+        while time.time() < end:
+            if self.view() == part:
+                return
+            time.sleep(.1)
+        self.fail(f"the page shows {self.view()!r}, not {part!r}: " + str(self.lab.js(self.page, "document.body.innerText"))[:800])
+
+    def click(self, sel):
+        self.assertTrue(self.lab.js(self.page, "(()=>{const b=document.querySelector(%s);if(!b||b.disabled||!b.offsetParent)return false;b.click();return true})()" % json.dumps(sel), gesture=True), f"{sel} cannot be clicked")
+
+    def title(self):
+        return self.lab.js(self.page, "document.getElementById('title').textContent")
+
+    def update(self):
+        self.click("#copy")
+        self.until("running", 20)
+        self.until("ready")
+
+    # ---- the notes
+    def notes(self):
+        files = self.lab.pull(self.page, "Uni notes")
+        self.assertTrue(files and all(k.startswith(lab.UNIT + "/") for k in files), sorted(files)[:3])
+        return {k[len(lab.UNIT) + 1:]: v for k, v in files.items() if "/.easel/" not in k}
+
+    def masked(self, files):
+        return whole.WholeCommand.masked(self, files)
+
+    def assertSame(self, want, got, skip=()):
+        want, got = ({k: v for k, v in x.items() if k not in skip} for x in (want, got))
+        self.assertEqual(sorted(want), sorted(got))
+        self.assertEqual([k for k in want if want[k] != got[k]], [])
+
+    def test_first_use_then_updates(self):
+        L = self.begin()
+        own, end = [], time.time() + 20
+        while not own and time.time() < end:
+            own = [t for t in L.pages() if L.id in t["url"]]
+            time.sleep(.1)
+        self.assertEqual(len(own), 1, "easel's page opens by itself after the install")
+        self.page = L.attach(own[0]["targetId"])
+        self.until("find", 20)
+        L.put(self.page, seen=self.site.origin)              # as after a click on easel's button in a Canvas tab
+        L.js(self.page, "location.reload()")
+        self.until("connect", 20)
+        L.js(self.page, "window.showDirectoryPicker=async()=>(await navigator.storage.getDirectory()).getDirectoryHandle('Uni notes',{create:true})")
+        term = lambda i, a, b: {"id": i, "name": f"Term {i}", "start_at": a, "end_at": b}
+        now, last = term(1, "2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"), term(2, "2019-01-01T00:00:00Z", "2019-06-01T00:00:00Z")
+        a, b = self.site.data["/api/v1/courses"]
+        self.site.data["/api/v1/courses"] = [dict(a, term=now), dict(b, term=last), {"id": 5, "name": "Respect and Safety", "course_code": "SSS_Safety", "term": term(3, None, None)}]
+        self.click("#go")
+        self.until("ready", 20)
+        self.assertEqual(L.js(self.page, "[...document.querySelectorAll('#units li')].map(x=>x.className+x.querySelector('b').textContent)"), ["EAS101"], "this semester's unit is ticked, and nothing else shows")
+        self.update()
+        self.assertEqual(self.title(), "Your notes are ready")
+        first = self.notes()
+        self.assertSame(whole.WholeCommand.expected(self), self.masked(first))
+
+        self.update()
+        self.assertEqual(self.title(), "Your notes are up to date")
+        self.assertSame(first, self.notes(), HISTORY)
+
+        # The student's own text stays, and the Canvas change arrives.
+        files = L.pull(self.page, "Uni notes")
+        files[f"{lab.UNIT}/{WEEK1}"] += b"\nmy own line\n"
+        files[f"{lab.UNIT}/{WEEK2}"] = files[f"{lab.UNIT}/{WEEK2}"].replace(b"Two questions on", b"EDITED BY ME")
+        files[f"{lab.UNIT}/mine.md"] = b"my file"
+        L.push(self.page, "Uni notes", files)
+        p = self.site.data[PAGE1]
+        self.site.data[PAGE1] = dict(p, body=p["body"] + "<p>NEW CANVAS TEXT</p>", updated_at="2026-12-20T09:00:00+10:00")
+        self.site.data["change_times"]["900102"] = "2026-12-20T09:00:00+10:00"
+        self.click("#full")
+        self.until("running", 20)
+        self.until("ready")
+        got = self.notes()
+        self.assertIn(b"my own line", got[WEEK1])
+        self.assertIn(b"NEW CANVAS TEXT", got[WEEK1])
+        self.assertIn(b"EDITED BY ME", got[WEEK2])
+        self.assertEqual(got["mine.md"], b"my file")
+
+        # Signed out of Canvas and of the university: the page asks, and every note stays.
+        self.site.signed_in = False
+        self.click("#copy")
+        self.until("signin", 60)
+        self.assertSame(got, self.notes())
+
+    def test_an_update_that_chrome_ends(self):
+        L = self.begin(stopper=True)
+        self.page = p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        self.assertTrue(L.go(p)["ok"])
+        U = lab.UNIT + "/"
+        base, home = L.pull(p, "Uni notes"), L.pull(p, "easel")
+        # Two notes whose names easel has to swap back, each with a line of the student.
+        base[U + WEEK1], base[U + WEEK2] = base[U + WEEK2] + b"\nMine, week two.\n", base[U + WEEK1] + b"\nMine, week one.\n"
+        record = U + ".easel/manifest.json"
+        m = json.loads(base[record].decode("utf-8"))
+        for n in m["notes"]:
+            n["path"] = {WEEK1: WEEK2, WEEK2: WEEK1}.get(n["path"], n["path"])
+        base[record] = json.dumps(m).encode("utf-8")
+        modules = f"/api/v1/courses/{fake_canvas.CID}/modules"
+        two = self.site.data[modules][1]
+        self.site.data[modules] = self.site.data[modules] + [dict(two, id=504, name="Week 3: New", position=4, items=[dict(two["items"][0], id=900401)])]
+
+        def fresh():
+            L.push(p, "Uni notes", base)
+            L.push(p, "easel", home)
+            L.put(p, moves=None, stopAt=0)
+
+        def seen():
+            files = L.pull(p, "Uni notes")
+            m = json.loads(files[record].decode("utf-8"))
+            self.assertFalse([k for k in files if k.endswith("unfinished.jsonl")])
+            notes = self.notes()
+            notes["INDEX.md"] = notes["INDEX.md"].split(b"## Last update")[0]
+            return notes, {n["path"]: bool(n.get("edited")) for n in m["notes"]}
+        fresh()
+        self.assertTrue(L.go(p)["ok"] and L.go(p)["ok"])
+        want = seen()
+        self.assertIn(b"Mine, week one.", want[0][WEEK1])
+        self.assertIn(b"Mine, week two.", want[0][WEEK2])
+        self.assertIn("3 Weeks/Week 03 - New.md", want[0])
+        at = 1
+        while True:
+            fresh()
+            L.put(p, stopAt=at)
+            L.start(p)
+            if L.wait(p)[0] == "last":
+                break
+            L.js(p, "chrome.runtime.sendMessage({to:'background',name:'finished',last:{ok:false,why:'stopped',at:0}}).then(()=>1)")
+            L.put(p, stopAt=0)
+            with self.subTest(change=at):
+                self.assertTrue(L.go(p)["ok"])
+                got = seen()
+                self.assertSame(want[0], got[0])
+                self.assertEqual(want[1], got[1])
+            at += 1
+        self.assertGreater(at, 8)
+
+        # Chrome itself ends while Canvas is read. The next Chrome finds the notes whole, and finishes.
+        fresh()
+        self.site.hold(f"/api/v1/courses/{fake_canvas.CID}/assignment_groups")
+        L.start(p)
+        self.assertTrue(self.site.held.wait(60))
+        L.c.proc.kill()
+        L.c.proc.wait(30)
+        self.site.release()
+        self.end()
+        time.sleep(1)
+        L = self.begin()
+        self.page = p = L.page()
+        self.assertTrue(L.go(p)["ok"])
+        self.assertSame(want[0], dict(self.notes(), **{"INDEX.md": want[0]["INDEX.md"]}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,8 +1,8 @@
 {
   "name": "easel-browser-tests",
   "private": true,
-  "description": "Runs the easel browser scripts against fake Canvas replies. Test-only: the installed easel needs no Node.",
+  "description": "Runs the easel browser scripts against fake Canvas replies, and holds the Python that the extension carries. Test-only: the installed easel needs no Node.",
   "type": "module",
   "scripts": { "test": "node test_scripts.mjs" },
-  "devDependencies": { "jsdom": "^25.0.1" }
+  "devDependencies": { "jsdom": "^25.0.1", "pyodide": "314.0.8" }
 }

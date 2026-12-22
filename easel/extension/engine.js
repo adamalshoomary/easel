@@ -1,0 +1,133 @@
+// One update, out of sight: reads Canvas with scrape.js, gives the data to the note writer (worker.js), and tells the page.
+import {get, set, channel, answer} from './store.js';
+import {scrape} from './scrape.gen.js';
+import {view} from './viewer.gen.js';
+
+const page = channel();
+const ask = async (name, more) => { const r = await chrome.runtime.sendMessage({to: 'background', name, ...more}); if (r.error) throw new Error(r.error); return r.value; };
+
+function writer() {
+  const w = new Worker('worker.js', {type: 'module'}), wait = new Map();
+  let id = 0;
+  w.onmessage = ({data}) => { const [ok, no] = wait.get(data.id); wait.delete(data.id); 'error' in data ? no(new Error(data.error)) : ok(data.value); };
+  w.onerror = (e) => { for (const [, no] of wait.values()) no(new Error('the note writer stopped: ' + e.message)); wait.clear(); };
+  return {call: (name, arg) => new Promise((ok, no) => { wait.set(++id, [ok, no]); w.postMessage({id, name, arg}); }), end: () => w.terminate()};
+}
+
+async function signedIn(canvas) {
+  const me = () => fetch(canvas + '/api/v1/users/self', {credentials: 'include', headers: {Accept: 'application/json'}}).then(r => r.status, (e) => String(e));
+  let s = await me();
+  if (s === 401 && await ask('renew', {canvas})) s = await me();
+  return s;
+}
+
+// scrape.js and viewer.js were written for a page. They get a page's names here, so both files stay as they are.
+async function read(canvas, cfg, w, tell) {
+  const csrf = await ask('csrf', {canvas});
+  const viewer = {};
+  const at = {origin: canvas, host: new URL(canvas).host, set href(u) { viewer.address = u; }, get href() { return canvas + '/'; }};
+  const doc = {cookie: '_csrf_token=' + csrf};
+  const net = async (url, init) => {
+    if (typeof url !== 'string' || !url.startsWith('easel:')) return fetch(url, init);
+    const path = url.slice(6), q = new URLSearchParams(path.split('?')[1]), unit = q.get('unit');
+    const r = await w.call('post', {path, body: init.body || ''});
+    if (path.startsWith('/log')) tell(null, {log: init.body});
+    if (path.startsWith('/bundle') && r.state) tell(unit, {stage: 'files', need: r.state.need || 0});
+    if (path.startsWith('/file')) tell(unit, {got: 1});
+    if (path.startsWith('/done')) tell(unit, {stage: 'done', flush: r.flush});
+    if (path.startsWith('/error')) tell(unit, {stage: 'failed'});
+    return new Response(r.body || '', {status: r.status || 200});
+  };
+  const win = {};
+  scrape(cfg, at, doc, net, win);
+  await win.__EASEL_RUN;
+  await new Promise(r => setTimeout(r, 400));       // scrape.js names the marked documents 300 ms after it ends
+  return {docs: viewer.address ? JSON.parse(decodeURIComponent(viewer.address.split('#easel=')[1])).docs : []};
+}
+
+// Marked feedback: Canvas sends a preview address on to its document viewer. The viewer writes a second session token
+// into the page, on the first opening only. The token in the address reads the comments, but the marked-up PDF
+// answers HTTP 500 to it (QUT, 2026-12-22).
+async function marked(doc, run) {
+  try {
+    const r = await fetch(doc.url, {credentials: 'include'});
+    const u = new URL(r.url), html = await r.text();
+    const of = (name) => (html.match(new RegExp(name + ':\\s*["\']([^"\']+)["\']')) || [])[1];
+    const token = of('accessToken'), documentId = of('documentId');
+    if (!token || !documentId) return {key: doc.key, status: 'the document viewer did not open (HTTP ' + r.status + ')'};
+    const saved = await new Promise((ok) => {
+      const net = (url, init) => fetch(new URL(url, u.origin), init);
+      const win = {DocViewer: {accessToken: token, documentId}};
+      let blob = null;
+      const doc1 = {createElement: () => ({click() { ok(blob); }, remove() {}}), body: {appendChild() {}}};
+      const at = {host: 'canvadocs', hash: '#easel=' + encodeURIComponent(JSON.stringify({run, docs: [doc]}))};
+      view(at, doc1, net, win, {createObjectURL: (b) => { blob = b; return ''; }});
+    });
+    return {...JSON.parse(await saved.text()).results[0], key: doc.key};
+  } catch (e) { return {key: doc.key, status: 'error ' + String(e).slice(0, 160)}; }
+}
+
+let now = null;
+async function run(options) {
+  const t0 = performance.now(), secs = () => Math.round((performance.now() - t0) / 100) / 10;
+  const settings = await get('settings'), folder = await get('folder');
+  const id = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+  now = {kind: 'progress', scale: !!options.scale, run: id, auto: !!options.auto, stage: 'start', units: {}};
+  for (const u of settings.units) now.units[u.code] = {stage: 'read', name: u.name, need: 0, got: 0};
+  const tell = (unit, m) => {
+    if (m.log) return;
+    const x = unit ? now.units[unit] : now;
+    for (const [k, v] of Object.entries(m)) x[k] = k === 'got' ? (x.got || 0) + v : v;
+    page.postMessage(now);
+  };
+  let w = null;
+  const end = async (r) => {
+    const last = {at: Date.now(), run: id, auto: !!options.auto, seconds: secs(), ...r};
+    await set('last', last);
+    if (options.asked) await answer(folder, {id: options.asked, state: 'done', ok: !!r.ok, why: r.why || null, summary: r.text || r.error || '', scale_needed: !!r.scale, problems: r.problems || []});
+    await set('history', [last, ...((await get('history')) || [])].slice(0, 30));
+    if (w) w.end();
+    await ask('finished', {last});         // the background script closes this page, then tells easel's page
+  };
+  try {
+    if (options.asked) await answer(folder, {id: options.asked, state: 'running'});
+    tell(null, {stage: 'start'});
+    if (!folder || await folder.queryPermission({mode: 'readwrite'}) !== 'granted') return await end({ok: false, why: 'folder'});
+    w = writer();
+    if (options.scale) {
+      // The scale changes the Grades notes only. They come from the data of the last update, so Canvas is not asked.
+      await w.call('begin', {run: id, canvas: settings.canvas, units: settings.units});
+      const r = await w.call('scale', {text: options.scale}), wrong = Object.values(r).flatMap(f => f ? [...f.clash, ...f.failed] : []);
+      return await end({ok: !wrong.length, scaled: true, units: [], problems: wrong});
+    }
+    const began = w.call('begin', {run: id, canvas: settings.canvas, units: settings.units, full: options.full, media: settings.media});
+    began.catch(() => {});
+    const s = await signedIn(settings.canvas);
+    if (s !== 200) return await end({ok: false, why: s === 401 ? 'signin' : 'network', status: s});
+    const {cfg} = await began, times = {ready: secs()};
+    tell(null, {stage: 'read'});
+    const {docs} = await read(settings.canvas, cfg, w, tell);
+    times.read = secs();
+    const problems = [];
+    for (const [c, u] of Object.entries(now.units)) if (u.flush) for (const k of ['clash', 'failed']) for (const p of u.flush[k]) problems.push(`${c}: ${k === 'clash' ? 'you saved this file during the update, so easel left it' : 'not written'}: ${p}`);
+    if (docs.length) {
+      tell(null, {stage: 'feedback', docs: docs.length});
+      const results = [];
+      for (const d of docs) { results.push(await marked(d, id)); tell(null, {read: results.length}); }
+      await w.call('feedback', {data: {easel: 'feedback', run: id, results}});
+      times.feedback = secs();
+    }
+    const r = await w.call('finish', {});
+    await end({ok: r.units.every(u => u.ok) && !problems.length, scale: /SCALE_NEEDED/.test(r.text), text: r.text, units: r.units, logs: r.logs, problems, times, marks: r.marks,
+      flush: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.flush && {...u.flush}]))});
+  } catch (e) {
+    await end({ok: false, why: 'error', error: String(e && e.message || e)});
+  }
+}
+
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (m.to !== 'engine') return;
+  if (m.name === 'now') { reply(now); return; }
+  run(m.options || {});
+  reply({started: true});
+});

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>easel</title>
+<link rel="icon" href="icon32.png">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<p class="brand">easel</p>
+<main>
+  <img class="top" src="top.webp" alt="">
+  <div class="sheet">
+    <h1 id="title" tabindex="-1">easel</h1>
+    <p id="lead" class="lead" role="status"></p>
+
+    <section id="find" hidden>
+      <input id="school" class="field" type="text" aria-labelledby="title" aria-describedby="lead" autocomplete="off" spellcheck="false">
+      <ul id="hits" class="hits"></ul>
+      <p class="small">Chrome asks for permission next. Choose Allow. easel reads Canvas and changes nothing there.</p>
+      <div class="or"><p>Or open Canvas in a tab. Click the puzzle piece at the top right of Chrome, then easel.</p><span class="chrome"></span></div>
+    </section>
+
+    <section id="connect" hidden>
+      <button id="go" class="go">Connect</button>
+      <p class="small mid">Chrome asks for permission next. Choose Allow. easel reads Canvas and changes nothing there.</p>
+      <button id="other-school" class="link">Another university</button>
+    </section>
+
+    <section id="signin" hidden>
+      <button id="open-canvas" class="go">Sign in to Canvas</button>
+      <p class="small mid">Sign in as you always do. This page comes back by itself.</p>
+    </section>
+
+    <section id="blocked" hidden>
+      <ol id="steps" class="steps"><li>Click the button below.</li><li>Next to <b>File System Access API</b>, choose <b>Enabled</b>.</li><li>Click <b>Relaunch</b>. Then open easel again.</li></ol>
+      <button id="open-flag" class="go">Open the Brave setting</button>
+    </section>
+
+    <section id="ready" hidden>
+      <ul id="units" class="units"></ul>
+      <button id="more" class="link">Show other courses</button>
+      <div id="scale" class="scale" hidden>
+        <h2>Which grades does your university give?</h2>
+        <p>Canvas does not say. easel uses them to work out the mark you need.</p>
+        <div id="scales" class="scales"></div>
+        <form id="own" hidden>
+          <p>Write each grade and its lowest mark.</p>
+          <div id="rows" class="rows"></div>
+          <button class="plain">Save</button>
+        </form>
+        <button id="own-open" class="link">Something else</button>
+        <button id="skip" class="link">Skip</button>
+      </div>
+      <p id="place" class="place" hidden><span>Saved in <b id="folder"></b></span> <button id="change" class="link">Change folder</button></p>
+      <button id="copy" class="go">Choose a folder and copy</button>
+      <p id="folder-note" class="small mid">Pick your Obsidian vault, or make a new folder inside Documents.</p>
+      <div class="foot"><label id="daily" class="daily"><input id="auto" type="checkbox" role="switch"><span></span>Update my notes every day</label>
+        <button id="full" class="link" hidden>Something missing? Read everything again</button></div>
+      <div id="pin" class="or" hidden><p>To come back, click the puzzle piece at the top right of Chrome, then easel.</p><span class="chrome"></span></div>
+    </section>
+
+    <section id="running" hidden>
+      <ul id="bars" class="units bars"></ul>
+      <p id="feedback" class="small" hidden></p>
+    </section>
+  </div>
+  <div class="stand"><img src="stand.webp" alt=""></div>
+</main>
+<template id="toolbar"><svg viewBox="0 0 196 58" aria-hidden="true"><rect class="b1" x=".5" y=".5" width="195" height="57" rx="10"/><rect class="b2" x="12" y="15" width="98" height="28" rx="14"/><path class="b3" d="M127 22h5a3.4 3.4 0 1 1 6 0h5v5.4a3.4 3.4 0 1 1 0 6V39h-16v-5.6a3.4 3.4 0 1 0 0-6z"/><circle class="b4" cx="135" cy="30" r="17"/><g class="b5"><circle cx="174" cy="22" r="2"/><circle cx="174" cy="29" r="2"/><circle cx="174" cy="36" r="2"/></g></svg></template>
+<script type="module" src="page.js"></script>
+</body>
+</html>

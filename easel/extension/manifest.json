@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "easel: Canvas to Markdown notes",
+  "short_name": "easel",
+  "version": "0.1",
+  "description": "Copy your Canvas units into Markdown notes on your computer. No extra sign-in.",
+  "minimum_chrome_version": "122",
+  "action": {
+    "default_title": "easel"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "alarms",
+    "cookies",
+    "offscreen",
+    "unlimitedStorage"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://127.0.0.1/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}
