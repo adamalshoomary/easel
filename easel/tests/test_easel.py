@@ -1722,6 +1722,166 @@ class KeptNotes(unittest.TestCase):
             self.assertEqual(u.result["written"], [])
 
 
+def with_lockable(b):
+    """One of each kind that Canvas can lock: a page, a quiz and a discussion in a module, a page and a discussion
+    outside the modules, and an assessment. The page links a file, a Canvas video and a Padlet board."""
+    b = as_full_read(b)
+    topic = f"{ORIGIN}/courses/9/discussion_topics/"
+    b["modules"][1]["items"] += [
+        {"id": 22, "type": "Quiz", "title": "Week 2 quiz", "content_id": 300, "html_url": f"{ORIGIN}/courses/9/modules/items/22",
+         "updated_at": "2026-07-02T00:00:00Z", "quiz": {"question_count": 5, "points_possible": 0, "quiz_type": "practice_quiz"},
+         "body_md": "Try the [practice sheet](FILE:506) first.", "locked": False,
+         "attempts": {"status": 200, "attempts": [{"id": 1, "attempt": 1, "score": 4, "points_possible": 5, "questions_status": 200,
+                                                   "questions": [{"name": "Q1", "text_md": "What is a stack?", "answers": ["A list"], "correct": True}]}]}},
+        {"id": 23, "type": "Discussion", "title": "Week 2 forum", "content_id": 400, "html_url": f"{ORIGIN}/courses/9/modules/items/23",
+         "posted_at": "2026-07-02T00:00:00Z", "author": "Dr Tutor", "body_md": "Share one example of recursion.", "locked": False, "attachments": ["507"],
+         "replies": {"status": 200, "entries": [{"depth": 0, "author": "Ann", "created_at": "2026-07-03T00:00:00Z", "message_md": "Russian dolls."}]}}]
+    b["extra_pages"] = [{"page_url": "reading-list", "title": "Reading list", "updated_at": "2026-07-01T00:00:00Z", "body_md": "Read chapter seven.", "locked": False}]
+    b["extra_discussions"] = [{"id": 401, "title": "Exam questions", "html_url": topic + "401", "posted_at": "2026-07-04T00:00:00Z", "author": "Dr Tutor",
+                               "body_md": "Post exam questions here.", "locked": False, "attachments": [], "replies": {"status": 200, "entries": []}}]
+    for fid, name in (("506", "practice.pdf"), ("507", "forum.pdf")):
+        b["files"][fid] = {"id": fid, "display_name": name, "size": 10, "content_type": "application/pdf", "updated_at": "2026-07-01T00:00:00Z"}
+    b["refs"][f"{ORIGIN}/courses/9/modules/items/22"] = [{"kind": "file", "id": "506", "title": "practice sheet"}]
+    return b
+
+
+def lock_all(b):
+    """The same unit after the teacher locked every item, as Canvas sends it (canvas-lms, read 2026-12-22): a page, a
+    quiz and an assessment come with no text, and a discussion comes with the reason for the lock as its text."""
+    b = copy.deepcopy(b)
+    b["scraped_at"] = LATER_FULL_READ_AT
+    why = lambda what: f"This {what} was locked 13 Nov at 23:59."
+    page = b["modules"][0]["items"][0]
+    page.update({"body_md": "", "locked": True, "lock_explanation": why("page")})
+    quiz, forum = b["modules"][1]["items"][1:3]
+    quiz.update({"body_md": "", "locked": True, "lock_explanation": why("quiz")})
+    quiz["attempts"]["attempts"][0].update({"questions": [], "questions_status": 403})
+    module_lock = 'This topic is part of the module <b>Week 2</b> and hasn&#39;t been unlocked yet.<br/><a href="/courses/9/modules">Visit the modules page.</a>'
+    forum.update({"body_md": f"This topic is part of the module **Week 2** and hasn't been unlocked yet.\n[Visit the modules page.]({ORIGIN}/courses/9/modules)",
+                  "locked": True, "lock_explanation": module_lock, "attachments": [], "replies": {"status": 403, "entries": []}})
+    b["extra_pages"][0] = {"page_url": "reading-list", "title": "Reading list", "status": 403, "locked": True}
+    b["extra_discussions"][0].update({"body_md": why("topic"), "locked": True, "lock_explanation": why("topic"), "replies": {"status": 403, "entries": []}})
+    b["assignments"][1].update({"description_md": "", "locked": True, "lock_explanation": why("assignment")})
+    for fid in ("502", "506", "507"):
+        del b["files"][fid]
+    b["media"], b["refs"] = {}, {}
+    return b
+
+
+class LockedLater(unittest.TestCase):
+    """Q45: a text that easel read before Canvas locked it stays in the notes, with the lock line above it."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q45-"))
+        p = easel.bundle_path("ABC101")
+        if p.exists():
+            p.unlink()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def rows(self):
+        return {(r["kind"], r["title"]): r for r in json.loads(notes_of(self.root)["coverage.json"])["rows"]}
+
+    def test_every_kind_keeps_its_text_through_many_runs(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        before, rows_before = notes_of(self.root), self.rows()
+        day = easel.fmt_date(a["scraped_at"])
+        b = lock_all(a)
+        first = None
+        for n in (2, 3, 4):
+            b["scraped_at"] = utc_stamp(easel.NOW + timedelta(days=n))        # a later copy date must not replace the first one
+            u, _ = run_live(b, self.root, full=True)
+            after = notes_of(self.root)
+            for name in before:
+                if not name.endswith(".md") or name in ("INDEX.md", ".easel/coverage.md"):
+                    continue
+                lost = [x for x in before[name].splitlines() if x not in after[name].splitlines()]
+                self.assertEqual(lost, [], f"run {n}: {name}")
+            week1, week2 = after["3 Weeks/Week 01 - Basics.md"], after["3 Weeks/Week 02 - More.md"]
+            kept = f"easel kept the text below from {day}.*\n\n"
+            self.assertIn(f"*Locked on Canvas: This page was locked 13 Nov at 23:59. {kept}Hello. Slides:", week1)
+            self.assertIn(f"*Locked on Canvas: This quiz was locked 13 Nov at 23:59. {kept}Try the [practice sheet](../Files/", week2)
+            self.assertIn(f"{kept}Share one example of recursion.", week2)
+            self.assertNotIn("Visit the modules page.\n[", week2)
+            for text in ("What is a stack?", "Russian dolls.", "forum.pdf"):
+                self.assertIn(text, week2)
+            self.assertIn(f"*Locked on Canvas: not available (HTTP 403). {kept}Read chapter seven.", after["1 Course Info/Pages not in any module.md"])
+            self.assertIn(f"{kept}Post exam questions here.", after["1 Course Info/Discussions not in any module.md"])
+            self.assertIn(f"{kept}Build it.", next(t for k, t in after.items() if "Assignment 2" in k))
+            rows = self.rows()
+            self.assertEqual(set(rows), set(rows_before))                     # links, videos and files keep their rows
+            for key in (("page", "Welcome"), ("quiz", "Week 2 quiz"), ("discussion", "Week 2 forum"), ("page", "Reading list"),
+                        ("discussion", "Exam questions"), ("assignment", "ABC101 Assignment 2: Build")):
+                self.assertEqual(rows[key]["outcome"], "copied", key)
+                self.assertIn(f"kept from {day}", rows[key]["detail"], key)
+            self.assertNotIn("INCOMPLETE", u.summary)
+            self.assertNotIn("Locked:", after["INDEX.md"])
+            if first is None:
+                first = after
+            else:
+                self.assertEqual(u.result["written"], [], f"run {n}")
+        T = next(self.root.glob("ABC101*"))
+        self.assertIn("text kept from an earlier run: Welcome (", (T / ".easel" / "report.txt").read_text(encoding="utf-8"))
+        easel.refresh_units(["ABC101"], self.root)                            # notes rewritten from the saved data alone
+        again = notes_of(self.root)
+        for name in first:
+            if name.endswith(".md") and name not in ("INDEX.md", ".easel/coverage.md"):
+                self.assertEqual(again[name], first[name], name)
+
+    def test_unlocked_text_follows_canvas_again(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        run_live(lock_all(a), self.root, full=True)
+        cfg = easel.reuse_cfg(easel.last_bundle("ABC101"))
+        self.assertNotIn("page:welcome", cfg["prev"])                         # locked texts are read again
+        self.assertNotIn("disc:400", easel.reusable_keys(easel.last_bundle("ABC101")))
+        c = copy.deepcopy(a)
+        c["modules"][0]["items"][0]["body_md"] = "New text."
+        c["modules"][1]["items"][1]["body_md"] = ""                           # the teacher removed this one
+        run_live(c, self.root, full=True)
+        after = notes_of(self.root)
+        self.assertIn("New text.", after["3 Weeks/Week 01 - Basics.md"])
+        self.assertNotIn("Hello. Slides:", after["3 Weeks/Week 01 - Basics.md"])
+        self.assertNotIn("practice sheet", after["3 Weeks/Week 02 - More.md"])
+        self.assertNotIn("easel kept the text", "".join(after.values()))
+
+    def test_text_locked_before_the_first_run(self):
+        a = lock_all(with_lockable(make_bundle()))
+        for _ in range(2):
+            run_live(a, self.root, full=True)
+            after = notes_of(self.root)
+            self.assertNotIn("easel kept the text", "".join(after.values()))
+            self.assertIn("## Welcome\n*[View on Canvas](https://canvas.example.edu/courses/9/pages/welcome)*\n\n"
+                          "*Locked on Canvas: This page was locked 13 Nov at 23:59.*", after["3 Weeks/Week 01 - Basics.md"])
+            self.assertEqual(after["3 Weeks/Week 02 - More.md"].count("Visit the modules page."), 1)      # the reason stands once
+            self.assertEqual(self.rows()[("page", "Welcome")]["outcome"], "refused")
+
+    def test_closed_discussion_shows_the_text_canvas_still_sends(self):
+        a = with_lockable(make_bundle())
+        a["modules"][1]["items"][2].update({"locked": True, "lock_explanation": "This topic is closed for comments."})
+        run_live(a, self.root, full=True)
+        week2 = notes_of(self.root)["3 Weeks/Week 02 - More.md"]
+        self.assertIn("*Locked on Canvas: This topic is closed for comments.*\n\nShare one example of recursion.", week2)
+        self.assertEqual(self.rows()[("discussion", "Week 2 forum")]["outcome"], "copied")
+
+    def test_failed_read_after_the_lock_keeps_the_text_and_its_date(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        run_live(lock_all(a), self.root, full=True)
+        before = notes_of(self.root)["3 Weeks/Week 01 - Basics.md"]
+        c = lock_all(a)
+        page = c["modules"][0]["items"][0]
+        for k in ("body_md", "updated_at", "lock_explanation"):
+            page.pop(k, None)
+        page.update({"status": 503, "locked": True})
+        run_live(c, self.root, full=True)
+        self.assertEqual(notes_of(self.root)["3 Weeks/Week 01 - Basics.md"], before)
+        run_live(lock_all(a), self.root, full=True)
+        self.assertEqual(notes_of(self.root)["3 Weeks/Week 01 - Basics.md"], before)
+
+
 def staging_folders():
     return {d.name for d in Path(tempfile.gettempdir()).iterdir() if easel.STAGING_RE.match(d.name)}
 

@@ -852,8 +852,19 @@ class Planner:
         if it.get("locked") or it.get("status") in (401, 403, 404):
             exp = it.get("lock_explanation") or ("not available (HTTP %s)" % it.get("status") if it.get("status") else "locked")
             exp = re.sub(r"<[^>]+>", "", str(exp)).strip()
+            if it.get("kept_locked"):
+                return f"*Locked on Canvas: {exp.rstrip('.')}. easel kept the text below from {it['kept_locked']}.*"
             return f"*Locked on Canvas: {exp}*"
         return None
+
+    def body_of(self, it):
+        """An item's text. A locked item gets the lock line first, then the text that Canvas still sends or that
+        easel kept from before the lock (Q45)."""
+        lock = self.locked(it)
+        if not lock:
+            return demote(it.get("body_md") or "")
+        text = demote(own_text(it))
+        return lock + ("\n\n" + text if text else "")
 
     @staticmethod
     def title_h2(title):
@@ -862,7 +873,7 @@ class Planner:
 
     def sec_page(self, it):
         url = f"{ORIGIN}/courses/{self.cid}/pages/{it['page_url']}"
-        body = self.locked(it) or demote(it.get("body_md") or "")
+        body = self.body_of(it)
         return f"## {self.title_h2(it.get('title'))}\n*[View on Canvas]({url})*\n\n{body}".rstrip()
 
     def card(self, a, title=None):
@@ -909,7 +920,7 @@ class Planner:
             bits.append(f"time limit: {q['time_limit']} min" if q.get("time_limit") else "time limit: none")
         meta = ("**Quiz:** " + "  |  ".join(bits)) if bits else ""
         link = f"\n\n[Open the assessment note](NOTE:asg:{q['assignment_id']})" if q.get("assignment_id") in self.asg else ""
-        body = self.locked(it) or demote(it.get("body_md") or "")
+        body = self.body_of(it)
         att = "" if q.get("assignment_id") in self.asg else self.attempts_md(it, level="###")
         return f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it['html_url']})*\n\n{meta}{link}\n\n{body}".rstrip() + (f"\n\n{att}" if att else "")
 
@@ -956,7 +967,7 @@ class Planner:
         if it.get("assignment_id") in self.asg:
             head.append(f"[Open the assessment note](NOTE:asg:{it['assignment_id']})")
         att = "".join(f"\n- [](FILE:{f})" for f in it.get("attachments", []))
-        body = self.locked(it) or demote(it.get("body_md") or "")
+        body = self.body_of(it)
         rep = self.replies_md(it)
         return (f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it['html_url']})*\n\n{'  '.join(head)}\n\n{body}"
                 f"{chr(10) + chr(10) + '**Attachments:**' + att if att else ''}".rstrip() + (f"\n\n{rep}" if rep else ""))
@@ -1115,6 +1126,8 @@ class Planner:
             head.append(f"> [!todo] Not submitted yet" + (f" · due {relative_days(a['due_at'])}" if a.get("due_at") else ""))
         secs = ["\n\n".join(head)]
         lock = f"*Locked on Canvas: {re.sub(r'<[^>]+>', '', a['lock_explanation'])}*" if a.get("locked") and a.get("lock_explanation") else ""
+        if a.get("kept_locked"):
+            lock = self.locked(a) or ""
         body = demote(a.get("description_md") or "").strip()
         if a.get("is_quiz_lti"):
             body = ("*New Quiz: Canvas does not let students read the questions or answers through its API. Open it on Canvas.*" + ("\n\n" + body if body else ""))
@@ -2422,10 +2435,11 @@ def week_status(planner):
     for n in planner.notes:
         if n["kind"] != "week":
             continue
-        txt = "\n".join(s for k, s in n["secs"] if k == "sec" and s)
+        # A locked item with nothing under its lock line. One with kept text has content (Q45).
+        shut = sum(1 for k, s in n["secs"] if k == "sec" and s and s.rstrip().rsplit("\n", 1)[-1].startswith("*Locked on Canvas"))
         if n["count"] == 0:
             empty.append(n["key"])
-        elif txt.count("*Locked on Canvas") >= n["count"]:
+        elif shut >= n["count"]:
             locked.append(n["key"])
         else:
             pub.append(n["key"])
@@ -2885,6 +2899,11 @@ def build_ledger(unit, P):
         rows.append({"kind": kind, "title": (title or "").strip() or "(untitled)", "found_in": found_in, "outcome": outcome, "detail": detail})
 
     def item_outcome(it):
+        if it.get("kept_locked"):
+            why = status_text(it["status"]) if it.get("status") not in (None, 200) else "locked on Canvas"
+            return "copied", f"kept from {it['kept_locked']}; {why}"
+        if it.get("locked") and it.get("status") in (None, 200) and own_text(it):
+            return "copied", "locked on Canvas, text still shown"
         if it.get("locked") or it.get("status") not in (None, 200):
             exp = it.get("lock_explanation")
             if it.get("status") not in (None, 200):
@@ -2953,14 +2972,15 @@ def build_ledger(unit, P):
                         if oc == "copied":
                             x = it.get("attempts") or {}
                             n_att = len(x.get("attempts") or [])
-                            d = f"description, settings and {n_att} attempt{'s' if n_att != 1 else ''}" if x.get("status") in (None, 200) else f"description and settings; attempts refused: HTTP {x['status']}"
+                            what = f"description, settings and {n_att} attempt{'s' if n_att != 1 else ''}" if x.get("status") in (None, 200) else f"description and settings; attempts refused: HTTP {x['status']}"
+                            d = f"{what}; {d}" if it.get("locked") and d else what
                         row("quiz", it["title"], title, oc, d)
                         embedded(it.get("html_url"), title)
                     elif t == "Discussion":
                         oc, d = item_outcome(it)
                         rp = it.get("replies") or {}
                         if oc == "copied" and rp.get("status") not in (None, 200):
-                            d = f"replies refused: HTTP {rp['status']}"
+                            d = (f"{d}; " if it.get("locked") and d else "") + f"replies refused: HTTP {rp['status']}"
                         row("discussion", it["title"], title, oc, d)
                         embedded(it.get("html_url"), title)
                         embedded(f"{ORIGIN}/courses/{cid}/discussion_topics/{it.get('content_id')}", title)
@@ -2976,7 +2996,7 @@ def build_ledger(unit, P):
             a = P.asg.get(n["asg_id"])
             if a:
                 s = a.get("submission") or {}
-                bits = ["brief"]
+                bits = [f"brief kept from {a['kept_locked']}, locked on Canvas" if a.get("kept_locked") else "brief"]
                 if a.get("rubric"):
                     bits.append("rubric")
                 if s.get("score") is not None:
@@ -3249,6 +3269,9 @@ def full_report(unit, changes):
             L.append("new items: " + "; ".join(f"{m[:30]}: {t}" for m, t in changes["added"][:20]))
         if changes.get("edited"):
             L.append("edited on Canvas: " + "; ".join(f"{m[:30]}: {t}" for m, t in changes["edited"][:20]))
+    shut = [f"{(x.get('title') or x.get('name') or x.get('page_url') or '').strip()} ({x['kept_locked']})" for x in lockable(b) if x.get("kept_locked")]
+    if shut:
+        L.append("locked on Canvas, text kept from an earlier run: " + ", ".join(dict.fromkeys(shut)))
     if unit.incomplete:
         L.append("INCOMPLETE: " + "; ".join(unit.incomplete))
     if res.get("frozen"):
@@ -3518,7 +3541,7 @@ def reusable_keys(last):
     """Texts in the last data that are whole: read in full, not locked, not kept from an earlier run. A reply list
     that Canvas refused (403, 404) counts as whole: the refusal is Canvas's answer, as in keep_previous()."""
     keys = set()
-    replies_ok = lambda r: bool(r) and r.get("status") is not None and not temporary(r.get("status")) and not r.get("kept_from")
+    replies_ok = lambda r: bool(r) and r.get("status") is not None and not temporary(r.get("status")) and not r.get("kept_from") and not r.get("kept_locked")
     for m in last.get("modules") or []:
         if m.get("frozen") or m.get("kept_from") or temporary(m.get("items_status")):
             continue
@@ -3793,7 +3816,8 @@ def keep_previous(unit, bundle):
         o = ((old or {}).get("tools") or {}).get(u)
         if temporary(t.get("status")) and o and o.get("host"):
             bundle["tools"][u] = dict(o)
-    if old and (kept_sections or n_kept):
+    n_locked = keep_locked(bundle, old, when) if old else 0
+    if old and (kept_sections or n_kept or n_locked):
         carry_last(bundle, old)
     if n_kept:
         lines.append(f"{n_kept} item{'s' if n_kept != 1 else ''} did not load today: kept from {when}")
@@ -3801,6 +3825,115 @@ def keep_previous(unit, bundle):
         lines.append(f"{n_frozen} module{'s' if n_frozen != 1 else ''} did not load today and nothing earlier exists: their notes were left as they were")
     unit.incomplete, unit.frozen = lines, frozen
     return bundle
+
+
+# ---------------------------------------------------------------- text that Canvas locked later (Q45)
+def is_locked(x):
+    """Canvas holds the item back: it says locked, or it refuses the read. A failed read is no lock."""
+    return bool(x.get("locked") and not temporary(x.get("status"))) or x.get("status") in (403, 404)
+
+
+def own_text(x):
+    """The item's own text. For a locked discussion Canvas sends the reason for the lock in place of the text
+    (canvas-lms, lib/api/v1/discussion_topics.rb, read 2026-12-22). That reason is no text of the item."""
+    text = (x.get("body_md") or "").strip()
+    if not text or not x.get("lock_explanation"):
+        return text
+    letters = lambda t: re.sub(r"[\W_]+", "", t).lower()
+    why = html.unescape(re.sub(r"<[^>]+>", " ", str(x["lock_explanation"])))
+    return "" if letters(re.sub(r"\]\([^)]*\)", "]", text)) == letters(why) else text
+
+
+def lockable(b):
+    """Every page, quiz, discussion and assessment in the data."""
+    return ([it for m in b.get("modules") or [] for it in m.get("items") or [] if it.get("type") in ("Page", "Quiz", "Discussion")]
+            + (b.get("extra_pages") or []) + (b.get("extra_discussions") or []) + (b.get("assignments") or []))
+
+
+def keep_locked(bundle, old, when):
+    """Q45: a text that easel read before Canvas locked it stays. Canvas then sends the item with no text, so the
+    text, a discussion's replies and files, and a quiz's settings and attempts come from the last data. The item
+    gets `kept_locked`, the date of that text. The saved data carries both forward through later runs.
+    Returns the number of items kept today or earlier."""
+    cid, old_when = bundle["course"]["id"], old.get("kept_from") or {}
+    before = {}
+
+    def remember(key, x, since):
+        if x.get("body_md") or key not in before:
+            before[key] = (x, x.get("kept_locked") or x.get("kept_from") or since or when)
+
+    for m in old.get("modules") or []:
+        for it in m.get("items") or []:
+            remember(item_key(it), it, m.get("kept_from") or old_when.get("modules"))
+    for pg in old.get("extra_pages") or []:
+        remember(pg.get("page_url"), pg, old_when.get("pages") or old_when.get("front_page"))
+    for d in old.get("extra_discussions") or []:
+        remember(f"Discussion:{d.get('id')}", d, old_when.get("discussions"))
+    refs, o_refs = bundle.setdefault("refs", {}), old.get("refs") or {}
+    n = 0
+
+    def kept(x, date, *addresses):
+        """Mark the item, and give its text the links, files and videos of the last data: (address today, address then)."""
+        x["kept_locked"] = date
+        for now, then in addresses:
+            have = {(r.get("kind"), r.get("id")) for r in refs.get(now) or []}
+            more = [r for r in o_refs.get(then) or [] if (r.get("kind"), r.get("id")) not in have]
+            if more:
+                refs[now] = (refs.get(now) or []) + more
+
+    def keep_item(it, kind, key, address=None):
+        nonlocal n
+        if it.get("kept_locked"):          # kept with a whole section, or the saved data itself (refresh)
+            n += 1
+            return
+        if not is_locked(it) or key not in before:
+            return
+        o, date = before[key]
+        took = False
+        if not own_text(it) and own_text(o):
+            it["body_md"], took = o["body_md"], True
+        if kind == "Quiz":
+            if not it.get("quiz") and o.get("quiz"):
+                it["quiz"] = o["quiz"]
+            now, then = it.get("attempts") or {}, o.get("attempts") or {}
+            if then.get("attempts") and now.get("status") != 200:
+                it["attempts"], took = dict(then), True
+            else:
+                was = {a.get("id"): a for a in then.get("attempts") or []}
+                for a in now.get("attempts") or []:
+                    past = was.get(a.get("id")) or {}
+                    if past.get("questions") and not a.get("questions") and past.get("attempt") == a.get("attempt"):
+                        a["questions"], a["questions_status"], took = past["questions"], past.get("questions_status"), True
+        elif kind == "Discussion":
+            if (o.get("replies") or {}).get("entries") and (it.get("replies") or {}).get("status") != 200:
+                it["replies"], took = dict(o["replies"], kept_locked=date), True
+            if took:
+                for f in ("posted_at", "author", "assignment_id", "attachments"):
+                    if not it.get(f) and o.get(f):
+                        it[f] = o[f]
+        if took:
+            kept(it, date, (address or it.get("html_url"), address or o.get("html_url")))
+            n += 1
+
+    for m in bundle.get("modules") or []:
+        for it in m.get("items") or []:
+            t = it.get("type")
+            if t in ("Page", "Quiz", "Discussion"):
+                keep_item(it, t, item_key(it), f"{ORIGIN}/courses/{cid}/pages/{it.get('page_url')}" if t == "Page" else None)
+    for pg in bundle.get("extra_pages") or []:
+        keep_item(pg, "Page", pg.get("page_url"), f"{ORIGIN}/courses/{cid}/pages/{pg.get('page_url')}")
+    for d in bundle.get("extra_discussions") or []:
+        keep_item(d, "Discussion", f"Discussion:{d.get('id')}")
+    o_asg = {a["id"]: a for a in old.get("assignments") or []}
+    for a in bundle.get("assignments") or []:
+        o = o_asg.get(a["id"]) or {}
+        if a.get("kept_locked"):
+            n += 1
+        elif a.get("locked") and not (a.get("description_md") or "").strip() and (o.get("description_md") or "").strip():
+            a["description_md"] = o["description_md"]
+            kept(a, o.get("kept_locked") or old_when.get("assignments") or when, (a.get("html_url"), o.get("html_url")))
+            n += 1
+    return n
 
 
 def merged_pages(today, last):
