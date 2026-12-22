@@ -5396,7 +5396,8 @@ def linux_password_store():
 
 def linux_parent_death():
     """Return a call for a new child program on Linux: the system ends the child when easel ends, also after a forced
-    stop. Chrome 158 on Linux keeps running when its pipe closes (2026-12-22). Other systems need no call."""
+    stop. Chrome 158 can hang when its pipe closes while it restores its last session, and it then ignores SIGTERM
+    (2026-12-22). SIGKILL closed it 24 of 24 times. Other systems have no such call. On macOS, end_stray_chrome does it."""
     if not sys.platform.startswith("linux"):
         return lambda: None
     import ctypes
@@ -5405,7 +5406,7 @@ def linux_parent_death():
         prctl = ctypes.CDLL(None).prctl
     except (OSError, AttributeError):
         return lambda: None
-    return lambda: prctl(1, int(signal.SIGTERM), 0, 0, 0)        # 1 is PR_SET_PDEATHSIG
+    return lambda: prctl(1, int(signal.SIGKILL), 0, 0, 0)        # 1 is PR_SET_PDEATHSIG
 
 
 class Chrome:
