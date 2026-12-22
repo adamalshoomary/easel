@@ -1969,44 +1969,45 @@ class FakeCanvas:
         self.httpd.server_close()
 
 
-def left_chrome_report(pid, exe, home):
-    """On Linux, say why a Chrome outlives its program: its signals, its threads, and which way of stopping it works."""
-    if not sys.platform.startswith("linux"):
-        return ""
-    def ends(n, seconds):
-        for _ in range(seconds * 5):
-            if not pid_alive(n):
-                return True
-            time.sleep(0.2)
-        return False
-    out = []
-    try:
-        lines = Path("/proc/%d/status" % pid).read_text().splitlines()
-        out.append(" ".join(x.replace("\t", " ") for x in lines if x.startswith(("State", "Sig", "Shd", "Threads"))))
-        for th in sorted(Path("/proc/%d/task" % pid).iterdir()):
-            out.append("%s %s" % ((th / "comm").read_text().strip(), (th / "wchan").read_text().strip()))
-        os.kill(pid, signal.SIGTERM)
-        out.append("ends on a second SIGTERM: %s" % ends(pid, 5))
-        if pid_alive(pid):
-            os.kill(pid, signal.SIGKILL)
-            out.append("ends on SIGKILL: %s" % ends(pid, 5))
-    except OSError as e:
-        out.append("report stopped: %s" % e)
-    for name, sig, settle in (("SIGTERM after 5 s", "SIGTERM", 5), ("SIGKILL at once", "SIGKILL", 0), ("pipe only after 5 s", None, 5)):
-        patch = ("easel.linux_parent_death = lambda: (lambda: None); " if sig is None else
-                 "easel.linux_parent_death = lambda: (lambda: prctl(1, int(signal.%s), 0, 0, 0)); " % sig)
-        code = ("import sys, time, signal, ctypes; prctl = ctypes.CDLL(None).prctl; sys.path.insert(0, %r); import easel; from pathlib import Path; %s"
-                "c = easel.Chrome(Path(%r), Path(%r)); easel.Tab(c); time.sleep(%d); print(c.proc.pid, flush=True); time.sleep(120)"
-                % (str(SCRIPTS), patch, str(exe), str(home / ("chrome-" + name.replace(" ", "-"))), settle))
+def forced_stops(exe, home, tries=8, wait=10):
+    """On Linux, stop easel by force at different moments. Count how often its Chrome ends, for each way of stopping it."""
+    from concurrent.futures import ThreadPoolExecutor
+    details = []
+
+    def one(job):
+        sig, settle, k = job
+        patch = "" if sig is None else "prctl(1, int(signal.%s), 0, 0, 0)" % sig
+        code = ("import sys, time, signal, ctypes; prctl = ctypes.CDLL(None).prctl; sys.path.insert(0, %r); import easel; from pathlib import Path; "
+                "easel.linux_parent_death = lambda: (lambda: %s); "
+                "c = easel.Chrome(Path(%r), Path(%r)); easel.Tab(c); time.sleep(%r); print(c.proc.pid, flush=True); time.sleep(120)"
+                % (str(SCRIPTS), patch or "None", str(exe), str(home / ("stop-%s-%s-%d" % (sig, settle, k))), settle))
         p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=dict(os.environ, EASEL_HOME=str(home)))
         n = int(p.stdout.readline())
         p.kill()
         p.wait(timeout=30)
         p.stdout.close()
-        out.append("%s: ends %s" % (name, ends(n, 10)))
-        if pid_alive(n):
+        end = time.time() + wait
+        while time.time() < end:
+            if not pid_alive(n):
+                return True
+            time.sleep(0.1)
+        try:
+            if len(details) < 3:
+                lines = Path("/proc/%d/status" % n).read_text().splitlines()
+                threads = ["%s %s" % ((x / "comm").read_text().strip(), (x / "wchan").read_text().strip()) for x in Path("/proc/%d/task" % n).iterdir()]
+                details.append("%s after %s s: %s | %s" % (sig, settle, " ".join(x.replace("\t", " ") for x in lines if x.startswith(("State", "Sig", "Shd"))), "; ".join(threads)))
             os.kill(n, signal.SIGKILL)
-    return "\n" + "\n".join(out)
+        except OSError:
+            pass
+        return False
+
+    out = []
+    with ThreadPoolExecutor(4) as pool:
+        for sig in (None, "SIGTERM", "SIGKILL"):
+            for settle in (0, 0.5, 3):
+                done = list(pool.map(one, [(sig, settle, k) for k in range(tries)]))
+                out.append("%s, stopped after %s s: Chrome ended %d of %d times" % (sig or "pipe only", settle, sum(done), tries))
+    return "\n".join(out + details)
 
 
 class SavedSignIn(unittest.TestCase):
@@ -2220,8 +2221,9 @@ class SavedSignIn(unittest.TestCase):
                     gone = True
                     break
                 time.sleep(0.2)
-            self.assertTrue(gone, "Chrome %d still runs after its program ended: %s"
-                            % (pid, "" if os.name == "nt" else process_line(pid) + left_chrome_report(pid, exe, self.home)))
+            if sys.platform.startswith("linux"):
+                print("\nFORCED STOPS\n" + forced_stops(exe, self.home) + "\nEND OF FORCED STOPS", file=sys.stderr, flush=True)
+            self.assertTrue(gone, "Chrome %d still runs after its program ended: %s" % (pid, "" if os.name == "nt" else process_line(pid)))
         finally:
             easel.set_origin(ORIGIN)
             site.close()
