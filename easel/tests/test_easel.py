@@ -1969,6 +1969,46 @@ class FakeCanvas:
         self.httpd.server_close()
 
 
+def left_chrome_report(pid, exe, home):
+    """On Linux, say why a Chrome outlives its program: its signals, its threads, and which way of stopping it works."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    def ends(n, seconds):
+        for _ in range(seconds * 5):
+            if not pid_alive(n):
+                return True
+            time.sleep(0.2)
+        return False
+    out = []
+    try:
+        lines = Path("/proc/%d/status" % pid).read_text().splitlines()
+        out.append(" ".join(x.replace("\t", " ") for x in lines if x.startswith(("State", "Sig", "Shd", "Threads"))))
+        for th in sorted(Path("/proc/%d/task" % pid).iterdir()):
+            out.append("%s %s" % ((th / "comm").read_text().strip(), (th / "wchan").read_text().strip()))
+        os.kill(pid, signal.SIGTERM)
+        out.append("ends on a second SIGTERM: %s" % ends(pid, 5))
+        if pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+            out.append("ends on SIGKILL: %s" % ends(pid, 5))
+    except OSError as e:
+        out.append("report stopped: %s" % e)
+    for name, sig, settle in (("SIGTERM after 5 s", "SIGTERM", 5), ("SIGKILL at once", "SIGKILL", 0), ("pipe only after 5 s", None, 5)):
+        patch = ("easel.linux_parent_death = lambda: (lambda: None); " if sig is None else
+                 "easel.linux_parent_death = lambda: (lambda: prctl(1, int(signal.%s), 0, 0, 0)); " % sig)
+        code = ("import sys, time, signal, ctypes; prctl = ctypes.CDLL(None).prctl; sys.path.insert(0, %r); import easel; from pathlib import Path; %s"
+                "c = easel.Chrome(Path(%r), Path(%r)); easel.Tab(c); time.sleep(%d); print(c.proc.pid, flush=True); time.sleep(120)"
+                % (str(SCRIPTS), patch, str(exe), str(home / ("chrome-" + name.replace(" ", "-"))), settle))
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env=dict(os.environ, EASEL_HOME=str(home)))
+        n = int(p.stdout.readline())
+        p.kill()
+        p.wait(timeout=30)
+        p.stdout.close()
+        out.append("%s: ends %s" % (name, ends(n, 10)))
+        if pid_alive(n):
+            os.kill(n, signal.SIGKILL)
+    return "\n" + "\n".join(out)
+
+
 class SavedSignIn(unittest.TestCase):
     """Q27: `run` does the whole update in easel's own Chrome. These cases need no Canvas account."""
 
@@ -2180,7 +2220,8 @@ class SavedSignIn(unittest.TestCase):
                     gone = True
                     break
                 time.sleep(0.2)
-            self.assertTrue(gone, "Chrome %d still runs after its program ended: %s" % (pid, "" if os.name == "nt" else process_line(pid)))
+            self.assertTrue(gone, "Chrome %d still runs after its program ended: %s"
+                            % (pid, "" if os.name == "nt" else process_line(pid) + left_chrome_report(pid, exe, self.home)))
         finally:
             easel.set_origin(ORIGIN)
             site.close()
