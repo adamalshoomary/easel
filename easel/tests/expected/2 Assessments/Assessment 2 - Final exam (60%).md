@@ -1,17 +1,14 @@
 ---
 easel: assessment
-unit: EAS101
-canvas: "http://127.0.0.1:PORT/courses/40123/assignments/2002"
 due: "2099-11-06 03:00"
-points: 100
 status: no-submission
 updated: YYYY-MM-DD
 ---
 
-# EAS101 Assessment 2: Final exam (60%)
-
-> [!info] Due Fri 6 Nov 2099, 03:00 (WHEN) · 100 points · group: Final exam, 60% of the unit · this task: about 60% of the unit · submit as: on paper
-> [View on Canvas](http://127.0.0.1:PORT/courses/40123/assignments/2002)
+> [!note] Not marked yet · 100 points
+> - Due Fri 6 Nov 2099, 03:00
+> - About 60% of the unit, in Final exam (60%)
+> - [Canvas](http://127.0.0.1:PORT/courses/40123/assignments/2002)
 
 ## Brief
 

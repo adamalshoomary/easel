@@ -551,14 +551,14 @@ class Notes(unittest.TestCase):
         self.assertIn("[Lecture 3 (Echo360)](https://echo360.net.au/lesson/9)", week1)
         self.assertIn("[the docs](https://www.python.org/)", week1)        # an ordinary website keeps its label
         a1 = next((T / "2 Assessments").glob("Assignment 1*.md")).read_text(encoding="utf-8")
-        self.assertIn("Class: mean 14.5, from 8 to 20 out of 20", a1)
+        self.assertIn("> - Class average 14.5, from 8 to 20\n", a1)
         a2 = next((T / "2 Assessments").glob("Assignment 2*.md")).read_text(encoding="utf-8")
         self.assertIn("New Quiz: Canvas does not let students read the questions", a2)
         debate = next((T / "2 Assessments").glob("Debate post*.md")).read_text(encoding="utf-8")
         self.assertIn("[Read the thread and replies](../1%20Course%20Info/Discussions%20not%20in%20any%20module.md)", debate)
         other = (T / "1 Course Info" / "Discussions not in any module.md").read_text(encoding="utf-8")
         self.assertIn("I say yes.", other)
-        self.assertIn("Open the assessment note", other)
+        self.assertIn("[Assessment note](../2%20Assessments/Debate%20post", other)
         week2 = (T / "3 Weeks" / "Week 02 - More.md").read_text(encoding="utf-8")
         self.assertIn("### Your attempts", week2)
         self.assertIn("**Attempt 1** · 1 / 2", week2)
@@ -697,6 +697,95 @@ class Notes(unittest.TestCase):
         self.assertIn("Hello.", (T / "3 Weeks" / "Week 01 - Basics.md").read_text(encoding="utf-8"))
         self.assertEqual((T / "my own note.md").read_text(encoding="utf-8"), "mine")
         self.assertTrue(any("marks released" in x for x in u.summary.split("\n")))
+
+
+class Layout(unittest.TestCase):
+    """Q43: how the notes look. Every Canvas word stays, in order."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q43-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_tidy(self):
+        t = easel.tidy
+        self.assertEqual(t("---\n\n#### Overview\n\n---\n\nText.\n\n###### Deep\n\n#\n\n-\n"), "### Overview\n\nText.\n\n#### Deep")
+        self.assertEqual(t("Text\n---\nMore"), "Text\n\nMore")
+        code = "```\n# not a heading\n---\n<b>**x **\n|  |\n```"
+        self.assertEqual(t(code), code)
+        self.assertEqual(t("1. Step\n\n   ```\n   ---\n   ```"), "1. Step\n\n   ```\n   ---\n   ```")
+        self.assertEqual(t(""), "")
+        self.assertEqual(t(None), "")
+
+    def test_tidy_tables(self):
+        t = easel.tidy
+        self.assertEqual(t("A\n\n|  |  |\n| --- | --- |\n|  | <br> |\n\nB"), "A\n\nB")
+        self.assertEqual(t("|  |  |\n| --- | --- |\n| Mon | 9 |\n|  |  |\n| Tue |  |"), "| Mon | 9 |\n| --- | --- |\n| Tue |  |")
+        self.assertEqual(t("|  | Rules:<br>- one<br>- a \\| b |\n| --- | --- |\n|  | End |"), "Rules:\n\n- one\n- a | b\n\nEnd")
+        full = "| A | B |\n| --- | --- |\n| 1 | x \\| y |"
+        self.assertEqual(t(full), full)
+        self.assertEqual(t("- item\n\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |"), "- item\n\n  | A | B |\n  | --- | --- |\n  | 1 | 2 |")
+
+    def test_tidy_bold_and_tags(self):
+        t = easel.tidy
+        self.assertEqual(t("Press **Save ** now"), "Press **Save** now")
+        self.assertEqual(t("**one****two** and **a** **b**"), "**onetwo** and **a b**")
+        for same in ("**a** b **c**", "x ** y", "***both*** **a **", "`**kwargs` **a **"):
+            self.assertEqual(t(same), same)
+        # Markdown reads a bare <word> as an HTML tag and hides it.
+        self.assertEqual(t("Replace <StudentNumber> in `<file>`, see <https://a.b/c>.<br>1 < 2"),
+                         "Replace \\<StudentNumber> in `<file>`, see <https://a.b/c>.<br>1 < 2")
+
+    def test_note_layout(self):
+        run_unit(make_bundle(), self.root)
+        T = next(self.root.glob("ABC101*"))
+        for f in list(T.glob("[123] */*.md")) + [T / "INDEX.md"]:
+            text = f.read_text(encoding="utf-8")
+            fm, body = easel.split_frontmatter(text)
+            self.assertLessEqual({k for k, _ in easel.fm_blocks(fm)}, {"easel", "due", "status", "score", "updated"}, f.name)
+            self.assertNotIn("\n---\n", body, f.name)
+            self.assertNotIn("View on Canvas", body, f.name)
+            if f.name != "INDEX.md":
+                self.assertFalse(body.lstrip().startswith("# "), f.name)
+        week = (T / "3 Weeks" / "Week 01 - Basics.md").read_text(encoding="utf-8")
+        self.assertIn("\n## On Canvas\n\n- [Welcome](https://canvas.example.edu/courses/9/pages/welcome)\n", week)
+        self.assertNotIn("In this week", week)
+        self.assertIn("does not read grading periods", (T / ".easel" / "report.txt").read_text(encoding="utf-8"))
+
+    def test_long_canvas_name_stays(self):
+        b = make_bundle()
+        b["assignments"][0]["name"] = "Assignment 1: " + "A very long name for one report " * 4
+        run_unit(b, self.root)
+        note = next(next(self.root.glob("ABC101*")).glob("2 Assessments/Assignment 1*.md"))
+        self.assertIn("**" + b["assignments"][0]["name"].strip() + "**", note.read_text(encoding="utf-8"))
+
+    def test_old_layout_updates_around_an_edit(self):
+        """A note in the 5.1.0 layout takes the new layout. A section the student changed stays as they left it."""
+        run_unit(make_bundle(), self.root)
+        T = next(self.root.glob("ABC101*"))
+        note = T / "3 Weeks" / "Week 01 - Basics.md"
+        link = "*[View on Canvas](https://canvas.example.edu/courses/9/pages/welcome)*"
+        old = f"# Week 01 - Basics\n\n> [!abstract] In this week\n> - Welcome\n\n## Welcome\n{link}\n\n---\n\nOld text.\n\n---\n\n## Gone\n\nOld item.\n"
+        for mine in (None, "Old text.\n\nMy own line."):
+            m = T / ".easel" / "manifest.json"
+            man = json.loads(m.read_text(encoding="utf-8"))
+            for n in man["notes"]:
+                if n["path"].endswith(note.name):
+                    n.update({"sha": easel.sha(old), "parts": easel.section_record(old), "edited": False})
+            m.write_text(json.dumps(man), encoding="utf-8")
+            body = old.replace("Old text.", mine) if mine else old
+            note.write_text(f"---\neasel: week\nunit: ABC101\nweek: 1\nupdated: 2026-01-01\nmood: good\n---\n\n{body}\n{easel.MY_NOTES}\n\nKeep me.\n", encoding="utf-8")
+            run_unit(make_bundle(), self.root)
+            out = note.read_text(encoding="utf-8")
+            self.assertIn("Keep me.", out)
+            self.assertIn("mood: good", out)
+            self.assertNotIn("week: 1", out)
+            self.assertNotIn("In this week", out)
+            self.assertNotIn("Old item.", out)
+            self.assertIn("## On Canvas", out)
+            self.assertEqual(f"## Welcome\n{link}\n\n---\n\nOld text.\n\nMy own line." in out, bool(mine))
+            self.assertEqual("Old text." in out, bool(mine))
 
 
 class Protection(unittest.TestCase):
@@ -916,7 +1005,7 @@ class FailedReads(unittest.TestCase):
         a1 = next((T / "2 Assessments").glob("Assignment 1*.md"))
         u = run_unit(self.failed_submissions(), self.root)
         text = a1.read_text(encoding="utf-8")
-        self.assertIn("Marked: **15 / 20**", text)
+        self.assertIn("> [!success] 15 / 20 (75%)\n", text)
         self.assertIn("Expand section 2.", text)
         self.assertIn("**✓ High Distinction**", text)
         self.assertIn("80%", (T / "2 Assessments" / "Grades.md").read_text(encoding="utf-8"))
@@ -1437,7 +1526,7 @@ class RepeatThroughServer(unittest.TestCase):
             self.assertIn("your submissions and marks (HTTP 503): kept from", out)
             T = next(root.glob("ABC101*"))
             a1 = next((T / "2 Assessments").glob("Assignment 1*.md")).read_text(encoding="utf-8")
-            self.assertIn("Marked: **15 / 20**", a1)
+            self.assertIn("> [!success] 15 / 20 (75%)\n", a1)
             self.assertIn("Hello. Slides:", (T / "3 Weeks" / "Week 01 - Basics.md").read_text(encoding="utf-8"))
             saved = json.loads((home / "bundles" / "canvas.example.edu" / "ABC101.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["assignments"][0]["submission"]["score"], 15)
@@ -1853,7 +1942,7 @@ class LockedLater(unittest.TestCase):
             run_live(a, self.root, full=True)
             after = notes_of(self.root)
             self.assertNotIn("easel kept the text", "".join(after.values()))
-            self.assertIn("## Welcome\n*[View on Canvas](https://canvas.example.edu/courses/9/pages/welcome)*\n\n"
+            self.assertIn("## Welcome\n\n"
                           "*Locked on Canvas: This page was locked 13 Nov at 23:59.*", after["3 Weeks/Week 01 - Basics.md"])
             self.assertEqual(after["3 Weeks/Week 02 - More.md"].count("Visit the modules page."), 1)      # the reason stands once
             self.assertEqual(self.rows()[("page", "Welcome")]["outcome"], "refused")

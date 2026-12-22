@@ -151,20 +151,6 @@ def fmt_date(iso):
     return f"{d.day} {d.strftime('%b %Y')}" if d else None
 
 
-def relative_days(iso):
-    d = parse_dt(iso)
-    if not d:
-        return ""
-    days = (d.date() - NOW.date()).days
-    if days == 0:
-        return "today"
-    if days == 1:
-        return "tomorrow"
-    if days == -1:
-        return "yesterday"
-    return f"in {days} days" if days > 0 else f"{-days} days ago"
-
-
 def pts(x):
     if isinstance(x, float) and x.is_integer():
         x = int(x)
@@ -175,17 +161,119 @@ def pct(x):
     return f"{x * 100:.1f}".rstrip("0").rstrip(".") + "%"
 
 
-def demote(md):
-    out, fence = [], False
-    for line in md.split("\n"):
-        if line.startswith("```"):
+def table_row(line):
+    """The cells of a Markdown table row, or None. A `\\|` stays inside its cell."""
+    s = line.strip()
+    if len(s) < 2 or not s.startswith("|") or not s.endswith("|"):
+        return None
+    return [c.strip() for c in re.split(r"(?<!\\)\|", s[1:-1])]
+
+
+def tidy_table(rows):
+    """Drop the empty rows and columns of a Canvas table. A table with one column left is a layout box: write it as text."""
+    head, body = rows[0], rows[2:]
+    n = max(len(r) for r in rows)
+    grid = [r + [""] * (n - len(r)) for r in [head] + body]
+    keep = [i for i in range(n) if any(re.sub(r"<br>|\s", "", r[i]) for r in grid)]
+    grid = [[r[i] for i in keep] for r in grid]
+    grid = [r for r in grid if any(re.sub(r"<br>|\s", "", c) for c in r)]
+    if not grid:
+        return []
+    if len(keep) == 1:
+        out = []
+        for r in grid:
+            text = re.sub(r"\s*<br>\s*", "\n", r[0].replace("\\|", "|")).strip()
+            # A list in a cell needs an empty line before it to read as a list.
+            text = re.sub(r"(?m)^((?![-*+] |\d+\. ).+)\n(?=[-*+] |\d+\. )", r"\1\n\n", text)
+            out += text.split("\n") + [""]
+        return out[:-1]
+    return ["| " + " | ".join(grid[0]) + " |", "| " + " | ".join(["---"] * len(keep)) + " |"] + \
+        ["| " + " | ".join(r) + " |" for r in grid[1:]]
+
+
+def tidy_bold(line):
+    """Bold that Markdown cannot draw: `**text **` and `**one****two**` show their stars. Move the spaces out and join the runs."""
+    if "**" not in line or "***" in line.replace("****", "") or "`" in line or "\\*" in line:
+        return line
+    parts = line.split("**")
+    if len(parts) % 2 == 0:
+        return line
+    out, bold = "", False
+    for i, p in enumerate(parts):
+        if i % 2 == 0:
+            if i and i < len(parts) - 1 and not p.strip() and bold:
+                out += p                    # only a space between two bold runs: one run
+                continue
+            if bold:
+                tail = out[len(out.rstrip()):]
+                out, bold = out.rstrip() + "**" + ("" if p[:1].isspace() else tail), False
+            out += p
+        elif bold:
+            out += p
+        elif p.strip():
+            out += ("" if out[-1:].isspace() else p[:len(p) - len(p.lstrip())]) + "**" + p.lstrip()
+            bold = True
+        else:
+            out += p
+    return out
+
+
+def show_tags(line):
+    """Text such as `<your name>` outside code reads as an HTML tag, and Markdown hides it. Escape it."""
+    parts = re.split(r"(`+[^`]*`+)", line)
+    return "".join(p if i % 2 else re.sub(r"(?<!\\)(?<!\]\()<(?!br>|https?:|mailto:)(?=[A-Za-z/!?])", r"\\<", p) for i, p in enumerate(parts))
+
+
+def tidy(md, top=3):
+    """Canvas text as it goes into a note, every word kept (owner, 2026-12-22). Rules, empty headings, empty bullets and
+    empty table cells go. Headings start at level `top` and skip no level. Code stays as it is."""
+    lines, fence, out, i = (md or "").split("\n"), False, [], 0
+    levels = set()
+    for line in lines:
+        if line.lstrip().startswith("```"):
             fence = not fence
         elif not fence:
-            m = re.match(r"^(#{1,6})(\s)", line)
+            m = re.match(r"^(#{1,6})\s+\S", line)
             if m:
-                line = ("#" * min(6, len(m.group(1)) + 1)) + line[len(m.group(1)):]
+                levels.add(len(m.group(1)))
+    level = {n: min(6, top + k) for k, n in enumerate(sorted(levels))}
+    fence = False
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif not fence:
+            if re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", line) or re.match(r"^\s*(#{1,6}|[-*+])\s*$", line):
+                if out and out[-1].strip():
+                    out.append("")
+                continue
+            m = re.match(r"^(#{1,6})(\s+\S.*)$", line)
+            if m:
+                line = "#" * level[len(m.group(1))] + m.group(2)
+            row, sep = table_row(line), table_row(lines[i]) if i < len(lines) else None
+            if row and sep and all(re.match(r"^:?-+:?$", c) for c in sep):
+                rows = [row, sep]
+                i += 1
+                while i < len(lines) and table_row(lines[i]) is not None:
+                    rows.append(table_row(lines[i]))
+                    i += 1
+                pad = line[:len(line) - len(line.lstrip())]      # a table inside a list stays inside it
+                out += [pad + show_tags(tidy_bold(x)) if x else x for x in tidy_table(rows)]
+                continue
+            line = show_tags(tidy_bold(line))
         out.append(line)
-    return "\n".join(out)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip("\n")
+
+
+def join_text(*parts):
+    return "\n\n".join(p for p in parts if p)
+
+
+def plain_name(name):
+    """A Canvas name without the unit code in front of it."""
+    s = (name or "").strip()
+    return UNIT_PREFIX.sub("", s).strip() or s
 
 
 def link_path(from_dir: Path, target: Path):
@@ -791,6 +879,7 @@ class Planner:
         self.tools = bundle.get("tools") or {}
         self.disc_note = {}
         self.quiz_items = {}
+        self.pages = []
 
     # ---- existing notes on disk
     def existing_notes(self):
@@ -862,9 +951,8 @@ class Planner:
         easel kept from before the lock (Q45)."""
         lock = self.locked(it)
         if not lock:
-            return demote(it.get("body_md") or "")
-        text = demote(own_text(it))
-        return lock + ("\n\n" + text if text else "")
+            return tidy(it.get("body_md"))
+        return join_text(lock, tidy(own_text(it)))
 
     @staticmethod
     def title_h2(title):
@@ -873,25 +961,43 @@ class Planner:
 
     def sec_page(self, it):
         url = f"{ORIGIN}/courses/{self.cid}/pages/{it['page_url']}"
-        body = self.body_of(it)
-        return f"## {self.title_h2(it.get('title'))}\n*[View on Canvas]({url})*\n\n{body}".rstrip()
+        self.pages.append(f"[{lbl(it.get('title') or 'Untitled')}]({url})")
+        return join_text(f"## {self.title_h2(it.get('title'))}", self.body_of(it))
+
+    @staticmethod
+    def where(url, *facts):
+        """The line under a heading: who and when, then the Canvas page."""
+        return "*" + " · ".join([f for f in facts if f] + [f"[Canvas]({url})"]) + "*"
+
+    def page_links(self):
+        """The Canvas address of each page in the note, together at its end (Q43). A link under each heading broke up the text."""
+        links, self.pages = self.pages, []
+        return [("part", "## On Canvas\n\n" + "\n".join(f"- {x}" for x in links))] if links else []
 
     def card(self, a, title=None):
         """A short entry in a week or module note that points to the assessment note."""
-        code, label = self.status_of(a)
-        s = a.get("submission") or {}
-        bits = []
+        code, _ = self.status_of(a)
+        facts = []
         if a.get("due_at"):
-            bits.append("due " + fmt_day(a["due_at"]))
-        if isinstance(a.get("points_possible"), (int, float)) and a["points_possible"] > 0:
-            bits.append(f"{pts(a['points_possible'])} points")
-        if code == "marked" and a.get("points_possible"):
-            bits.append(f"marked {pts(s.get('score'))}/{pts(a['points_possible'])}")
-        else:
-            bits.append(label.lower() if code != "todo" else "not submitted yet")
-        kind = {"marked": "success", "submitted": "info", "missing": "warning", "overdue": "warning", "excused": "note"}.get(code, "todo")
-        return (f"## {self.title_h2(title or a['name'])}\n> [!{kind}] Assessment · " + " · ".join(bits) +
-                f"\n> [Open the assessment note](NOTE:asg:{a['id']}) · [View on Canvas]({a['html_url']})")
+            facts.append("Due " + fmt_day(a["due_at"]))
+        facts += [f"[Assessment note](NOTE:asg:{a['id']})", f"[Canvas]({a['html_url']})"]
+        return f"## {self.title_h2(title or a['name'])}\n\n> [!{CALLOUT.get(code, 'todo')}] {self.result_line(a)}\n> " + " · ".join(facts)
+
+    def result_line(self, a, points=True):
+        """The mark, or where the work stands."""
+        code, label = self.status_of(a)
+        p = a.get("points_possible")
+        if code == "marked":
+            mark, s = mark_text(a), a.get("submission") or {}
+            mark = mark[:1].upper() + mark[1:]
+            if "/" in mark:
+                mark += f" ({pct(s['score'] / p)})"
+                if s.get("grade") not in (None, "", str(s.get("score")), pts(s.get("score"))):
+                    mark += f", grade {s['grade']}"
+            return mark
+        if points and isinstance(p, (int, float)) and p > 0 and code != "excused":
+            label += f" · {pts(p)} point{'s' if p != 1 else ''}"
+        return label
 
     def replies_md(self, it):
         rp = it.get("replies") or {}
@@ -901,8 +1007,8 @@ class Planner:
         out = [f"### Replies ({len(ents)})"]
         for e in ents:
             q = "> " * (e.get("depth", 0) + 1)
-            head = f"**{e.get('author') or 'Unknown'}, {fmt_dt(e.get('created_at'))}**"
-            txt = (e.get("message_md") or "").strip()
+            head = f"**{e.get('author') or 'Unknown'}, {fmt_day(e.get('created_at'))}**"
+            txt = tidy(e.get("message_md"), 4)
             out.append(q + head + ("\n" + "\n".join(q + ln if ln else q.rstrip() for ln in txt.split("\n")) if txt else ""))
         return "\n\n".join(out)
 
@@ -910,19 +1016,21 @@ class Planner:
         q = it.get("quiz") or {}
         bits = []
         if q:
-            bits.append(f"questions: {q.get('question_count', 'n/a')}")
-            bits.append(f"points: {pts(q['points_possible'])}" if isinstance(q.get("points_possible"), (int, float)) else "points: n/a")
+            if q.get("question_count") is not None:
+                bits.append(f"{q['question_count']} question{'s' if q['question_count'] != 1 else ''}")
+            if isinstance(q.get("points_possible"), (int, float)):
+                bits.append(f"{pts(q['points_possible'])} point{'s' if q['points_possible'] != 1 else ''}")
             for k in ("due_at", "unlock_at", "lock_at"):
                 if q.get(k):
-                    bits.append(f"{k[:-3].replace('_', ' ')}: {fmt_dt(q[k])}")
+                    bits.append(f"{({'due_at': 'due', 'unlock_at': 'opens', 'lock_at': 'closes'})[k]} {fmt_day(q[k])}")
             if q.get("allowed_attempts") is not None:
-                bits.append(f"allowed attempts: {'unlimited' if q['allowed_attempts'] == -1 else q['allowed_attempts']}")
-            bits.append(f"time limit: {q['time_limit']} min" if q.get("time_limit") else "time limit: none")
-        meta = ("**Quiz:** " + "  |  ".join(bits)) if bits else ""
-        link = f"\n\n[Open the assessment note](NOTE:asg:{q['assignment_id']})" if q.get("assignment_id") in self.asg else ""
+                bits.append("unlimited attempts" if q["allowed_attempts"] == -1 else f"{q['allowed_attempts']} attempt{'s' if q['allowed_attempts'] != 1 else ''}")
+            bits.append(f"{q['time_limit']} min" if q.get("time_limit") else "no time limit")
+        if q.get("assignment_id") in self.asg:
+            bits.append(f"[Assessment note](NOTE:asg:{q['assignment_id']})")
         body = self.body_of(it)
         att = "" if q.get("assignment_id") in self.asg else self.attempts_md(it, level="###")
-        return f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it['html_url']})*\n\n{meta}{link}\n\n{body}".rstrip() + (f"\n\n{att}" if att else "")
+        return join_text(f"## {self.title_h2(it['title'])}", self.where(it["html_url"], *bits), body, att)
 
     def attempts_md(self, it, level="##"):
         """The student's own attempts at a classic quiz: score, each question, and whether the answer was right."""
@@ -942,7 +1050,7 @@ class Planner:
             if a.get("score") is not None and not survey:
                 head += f" · {pts(a['score'])} / {pts(a.get('points_possible') or q.get('points_possible'))}"
             if a.get("finished_at"):
-                head += f" · {fmt_dt(a['finished_at'])}"
+                head += f" · {fmt_day(a['finished_at'])}"
             out.append(head)
             qs = a.get("questions") or []
             if not qs:
@@ -957,20 +1065,19 @@ class Planner:
                     lines.append("   Options: " + "; ".join(cell(o) for o in qq["answers"][:12]))
             out.append("\n".join(lines))
         if not survey:
-            out.append("*✓ right, ✗ wrong. Canvas shows easel whether each answer was right, and the options. It does not show which option you picked.*")
+            out.append("*✓ right, ✗ wrong. Canvas does not say which option you picked.*")
         return "\n\n".join(out)
 
     def sec_discussion(self, it):
-        head = []
-        if it.get("posted_at"):
-            head.append(f"**Posted:** {fmt_dt(it['posted_at'])}" + (f" by {it['author']}" if it.get("author") else ""))
+        facts = [it.get("author"), fmt_day(it.get("posted_at"))]
         if it.get("assignment_id") in self.asg:
-            head.append(f"[Open the assessment note](NOTE:asg:{it['assignment_id']})")
-        att = "".join(f"\n- [](FILE:{f})" for f in it.get("attachments", []))
-        body = self.body_of(it)
-        rep = self.replies_md(it)
-        return (f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it['html_url']})*\n\n{'  '.join(head)}\n\n{body}"
-                f"{chr(10) + chr(10) + '**Attachments:**' + att if att else ''}".rstrip() + (f"\n\n{rep}" if rep else ""))
+            facts.append(f"[Assessment note](NOTE:asg:{it['assignment_id']})")
+        return join_text(f"## {self.title_h2(it['title'])}", self.where(it["html_url"], *facts), self.body_of(it),
+                         self.attached(it), self.replies_md(it))
+
+    @staticmethod
+    def attached(it):
+        return "\n".join(f"- [](FILE:{f})" for f in it.get("attachments") or [])
 
     def sec_item(self, it):
         t = it["type"]
@@ -980,7 +1087,7 @@ class Planner:
             a = self.asg.get(it.get("assignment_id") or it.get("content_id"))
             if a:
                 return self.card(a, it["title"])
-            return f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it['html_url']})*\n\n*Not available (HTTP {it.get('status')})*"
+            return join_text(f"## {self.title_h2(it['title'])}", self.where(it["html_url"]), f"*Not available (HTTP {it.get('status')})*")
         if t == "Quiz":
             return self.sec_quiz(it)
         if t == "Discussion":
@@ -992,8 +1099,8 @@ class Planner:
             return f"## {self.title_h2(it['title'])}\n\n[{it['title']}]({u})"
         if t == "ExternalTool":
             name = service_name(it.get("external_url") or it.get("html_url"), self.tools)
-            return f"## {self.title_h2(it['title'])}\n*[Open on Canvas]({it['html_url']})* ({name})"
-        return f"## {self.title_h2(it['title'])}\n*[View on Canvas]({it.get('html_url', '')})*"
+            return join_text(f"## {self.title_h2(it['title'])}", self.where(it["html_url"], name))
+        return join_text(f"## {self.title_h2(it['title'])}", self.where(it.get("html_url", "")))
 
     # ---- one assessment note
     def rubric_md(self, a):
@@ -1034,11 +1141,12 @@ class Planner:
             rows.append(line)
         if marked:
             rows.append(f"| **Total** | **{pts(total)}** | | **{pts(got_total)}** |")
-        out.append("\n".join(rows))
+        if marked:       # without marks, the headings below already name each criterion and its points
+            out.append("\n".join(rows))
         for i, c in enumerate(crit, 1):
             part = [f"### {i}. {cell(c.get('description'))} ({pts(c.get('points'))} points)"]
             if c.get("long_description"):
-                part.append(demote(demote(plain_rubric(c["long_description"]))))
+                part.append(tidy(plain_rubric(c["long_description"]), 4))
             r, hit = reached(c) if marked else ({}, None)
             rt = c.get("ratings") or []
             if rt:
@@ -1086,49 +1194,36 @@ class Planner:
         if g is None:
             g = next((x for x in self.b.get("assignment_groups") or [] if x["id"] == a.get("assignment_group_id")), None)
         w = self.grades.weight_of(a)
-        info = []
-        if a.get("due_at"):
-            info.append(f"Due {fmt_day(a['due_at'])} ({relative_days(a['due_at'])})")
-        else:
-            info.append("No due date on Canvas")
-        if isinstance(a.get("points_possible"), (int, float)):
-            info.append(f"{pts(a['points_possible'])} points")
-        if g:
-            gw = f", {pts(g.get('group_weight'))}% of the unit" if self.grades.weighted and g.get("group_weight") else ""
-            info.append(f"group: {g.get('name')}{gw}")
-        if w is not None and self.grades.weighted:
-            info.append(f"this task: about {pct(w)} of the unit")
+        num = isinstance(a.get("points_possible"), (int, float))
+        when = "Due " + fmt_day(a["due_at"]) if a.get("due_at") else "No due date on Canvas"
         if a.get("lock_at"):
-            info.append(f"closes {fmt_day(a['lock_at'])}")
-        if a.get("allowed_attempts") not in (None, -1):
-            info.append(f"{a['allowed_attempts']} attempt{'s' if a['allowed_attempts'] != 1 else ''} allowed")
+            when += f", closes {fmt_day(a['lock_at'])}"
+        facts = [when]
+        if s.get("submitted_at"):
+            facts.append(f"Submitted {fmt_day(s['submitted_at'])}" + (", late" if s.get("late") else "") +
+                         (f", attempt {s['attempt']}" if (s.get("attempt") or 1) > 1 else ""))
+        if code == "marked" and s.get("graded_at"):
+            marked = f"arked {fmt_date(s['graded_at'])}"
+            facts.append(facts.pop() + ", m" + marked if len(facts) > 1 else "M" + marked)
+        st = a.get("score_statistics") or {}
+        if code == "marked" and isinstance(st.get("mean"), (int, float)) and num and a["points_possible"]:
+            facts.append(f"Class average {pts(st['mean'])}" + (f", from {pts(st['min'])} to {pts(st['max'])}" if st.get("min") is not None and st.get("max") is not None else ""))
+        worth = f"About {pct(w)} of the unit" if w is not None and self.grades.weighted else ""
+        if g:
+            gw = f" ({pts(g.get('group_weight'))}%)" if self.grades.weighted and g.get("group_weight") else ""
+            worth += (", in " if worth else "In ") + f"{plain_name(g.get('name'))}{gw}"
+        if worth:
+            facts.append(worth)
         types = [t.replace("_", " ") for t in a.get("submission_types") or [] if t != "none"]
-        if types:
-            info.append("submit as: " + ", ".join(types))
-        head = [f"> [!info] " + " · ".join(info) + f"\n> [View on Canvas]({a['html_url']})"]
-        if code == "marked":
-            p = a.get("points_possible")
-            frac = (s["score"] / p) if isinstance(p, (int, float)) and p else None
-            grade = f" · grade {s['grade']}" if s.get("grade") not in (None, "", str(s.get("score")), pts(s.get("score"))) else ""
-            st = a.get("score_statistics") or {}
-            stat = ""
-            if isinstance(st.get("mean"), (int, float)) and isinstance(p, (int, float)) and p:
-                stat = f"\n> Class: mean {pts(st['mean'])}" + (f", from {pts(st['min'])} to {pts(st['max'])}" if st.get("min") is not None and st.get("max") is not None else "") + f" out of {pts(p)}"
-            head.append(f"> [!success] Marked: **{pts(s['score'])} / {pts(p)}**" + (f" ({pct(frac)})" if frac is not None else "") + grade +
-                        (f" · marked {fmt_date(s.get('graded_at'))}" if s.get("graded_at") else "") + stat)
-        elif code == "submitted":
-            head.append(f"> [!info] Submitted {fmt_day(s.get('submitted_at'))}" + (" · late" if s.get("late") else "") + " · not marked yet")
-        elif code in ("missing", "overdue"):
-            head.append(f"> [!warning] {label}.")
-        elif code == "excused":
-            head.append("> [!note] Excused.")
-        elif code == "todo":
-            head.append(f"> [!todo] Not submitted yet" + (f" · due {relative_days(a['due_at'])}" if a.get("due_at") else ""))
-        secs = ["\n\n".join(head)]
+        if types and code in ("todo", "missing", "overdue"):
+            facts.append(f"Submit as {', '.join(types)}" + (f", {a['allowed_attempts']} attempt{'s' if a['allowed_attempts'] != 1 else ''}"
+                                                           if a.get("allowed_attempts") not in (None, -1) else ""))
+        facts.append(f"[Canvas]({a['html_url']})")
+        secs = [f"> [!{CALLOUT.get(code, 'todo')}] {self.result_line(a)}\n" + "\n".join(f"> - {x}" for x in facts)]
         lock = f"*Locked on Canvas: {re.sub(r'<[^>]+>', '', a['lock_explanation'])}*" if a.get("locked") and a.get("lock_explanation") else ""
         if a.get("kept_locked"):
             lock = self.locked(a) or ""
-        body = demote(a.get("description_md") or "").strip()
+        body = tidy(a.get("description_md"))
         if a.get("is_quiz_lti"):
             body = ("*New Quiz: Canvas does not let students read the questions or answers through its API. Open it on Canvas.*" + ("\n\n" + body if body else ""))
         secs.append("## Brief\n\n" + (lock + ("\n\n" if lock and body else "") + body if (lock or body) else "*No description on Canvas.*"))
@@ -1143,17 +1238,14 @@ class Planner:
         if rub:
             secs.append(rub)
         sub = []
-        if s.get("submitted_at"):
-            sub.append(f"**Submitted:** {fmt_dt(s['submitted_at'])}" + (f" (attempt {s['attempt']})" if s.get("attempt") else "") +
-                       (" · late" if s.get("late") else ""))
         for fid in s.get("files") or []:
             sub.append(f"- [](FILE:{fid})")
         if s.get("url"):
             sub.append(f"- Link submitted: <{s['url']}>")
         if s.get("body_md"):
-            sub.append("**Text you submitted:**\n\n" + demote(s["body_md"]))
+            sub.append(("\n" if sub else "") + tidy(s["body_md"]))
         for h in s.get("history") or []:
-            sub.append(f"- Earlier attempt {h.get('attempt')}: {fmt_dt(h.get('submitted_at')) or 'no date'}" +
+            sub.append(f"- Earlier attempt {h.get('attempt')}: {fmt_day(h.get('submitted_at')) or 'no date'}" +
                        (": " + ", ".join(h.get("files") or []) if h.get("files") else ""))
         if sub:
             secs.append("## Your submission\n\n" + "\n".join(sub))
@@ -1163,10 +1255,10 @@ class Planner:
             fb.append("### Comments")
             for c in cm:
                 who = c.get("author") or "Comment"
-                txt = re.sub(r"\n", "\n> ", (c.get("comment") or "").strip())
+                txt = re.sub(r"\n", "\n> ", tidy(c.get("comment"), 4))
                 extra = "".join(f"\n> - [](FILE:{f})" for f in c.get("attachments") or [])
                 media = f"\n> [Media comment]({c['media']['url']})" if (c.get("media") or {}).get("url") else ""
-                fb.append(f"> **{who}** · {fmt_dt(c.get('created_at'))}\n> {txt}{extra}{media}".rstrip())
+                fb.append(f"> **{who}** · {fmt_day(c.get('created_at'))}\n> {txt}{extra}{media}".rstrip())
         for fid in s.get("files") or []:
             key = f"{s.get('id')}-{fid}"
             f = self.feedback.get(key)
@@ -1205,43 +1297,33 @@ class Planner:
             if g["kind"] == "module":
                 n += 1
                 g["title_numbered"] = f"{n:02d} {g['title']}"
-            secs, count, outline = [], 0, []
+            secs, count = [], 0
             for m in g["modules"]:
                 for it in m["items"]:
                     if it["type"] == "SubHeader":
                         secs.append(("sub", f"> **{it['title'].strip()}**"))
                         continue
                     secs.append(("sec", self.sec_item(it)))
-                    outline.append(it["title"].strip())
                     count += 1
                     if it["type"] == "Discussion" and it.get("content_id"):
                         self.disc_note[it["content_id"]] = g["key"]
                     if it["type"] == "Quiz" and (it.get("quiz") or {}).get("assignment_id"):
                         self.quiz_items[it["quiz"]["assignment_id"]] = it
-            if len(outline) >= 4:
-                lead = "In this week" if g["kind"] == "week" else "In this module"
-                secs.insert(0, ("lead", f"> [!abstract] {lead}\n" + "\n".join(f"> - {cell(x)}" for x in outline)))
             self.notes.append({"key": g["key"], "kind": g["kind"], "dir": g["dir"], "frozen": any(m.get("frozen") for m in g["modules"]),
                                "title": g["title"] if g["kind"] == "week" else g["title_numbered"],
                                "source": g["title"], "module_ids": [m["id"] for m in g["modules"]],
                                "slugs": {it["page_url"] for m in g["modules"] for it in m["items"] if it.get("page_url")},
-                               "nums": g.get("nums"), "count": count, "secs": secs,
-                               "fm": {"easel": g["kind"], "unit": self.u.code,
-                                      **({"week": g["nums"][0]} if g["kind"] == "week" else {}),
-                                      "canvas": f"{ORIGIN}/courses/{self.cid}/modules"}})
+                               "nums": g.get("nums"), "count": count, "secs": secs + self.page_links(),
+                               "fm": {"easel": g["kind"]}})
 
         c = b["course"]
-        info = [f"**Course:** {c['name']}  |  **Code:** {c.get('course_code')}  |  **Canvas id:** {self.cid}"]
-        if c.get("term"):
-            info.append(f"**Term:** {c['term']}")
-        ci = ["## Course\n*[View on Canvas](%s/courses/%s)*\n\n%s" % (ORIGIN, self.cid, "\n\n".join(info))]
+        ci = [join_text("## Course", " · ".join([f"**{c['name']}**"] + ([c["term"]] if c.get("term") else []) + [f"[Canvas]({ORIGIN}/courses/{self.cid})"]))]
         staff = b.get("staff")
         if staff:
             # Canvas lists one person's roles in a different order on each read: sorted, the note changes only when a role does.
-            rows = ["| Name | Role |", "| --- | --- |"] + [f"| {cell(p['name'])} | {cell(', '.join(sorted(p.get('roles') or [])))} |"
+            rows = ["| Name | Role |", "| --- | --- |"] + [f"| {cell(p['name'])} | {cell(', '.join(role_names(p.get('roles'))))} |"
                                                          for p in sorted(staff, key=lambda p: (p.get('sortable_name') or p['name']).lower())]
-            ci.append("## Teaching staff\n\nNames and roles from Canvas. Canvas does not show staff emails to students; "
-                      "look for them on the unit's own pages.\n\n" + "\n".join(rows))
+            ci.append("## Teaching staff\n\n" + "\n".join(rows))
         elif c.get("teachers"):
             why = (b.get("api_status") or {}).get("staff")
             ci.append("## Teaching staff\n\n" + ", ".join(c["teachers"]) +
@@ -1256,23 +1338,21 @@ class Planner:
         if evs:
             rows = []
             for e in evs:
-                when = fmt_day(e["start_at"]) if e.get("all_day") else fmt_dt(e.get("start_at"))
+                when = fmt_day(e["start_at"]) if e.get("all_day") else fmt_day(e.get("start_at"))
                 where = f" · {cell(e['location'])}" if e.get("location") else ""
                 desc = re.sub(r"\s+", " ", e.get("description_md") or "").strip()
                 rows.append(f"- **{when}** [{cell(e.get('title') or 'Event')}]({e.get('html_url') or ORIGIN}){where}" + (f": {desc[:200]}" if desc else ""))
-            ci.append(f"## Dates\n*[Calendar on Canvas]({ORIGIN}/calendar?include_contexts=course_{self.cid})*\n\nEvents from the unit's Canvas calendar. Assessment due dates are in the Grades note.\n\n" + "\n".join(rows))
+            ci.append(join_text("## Dates", self.where(f"{ORIGIN}/calendar?include_contexts=course_{self.cid}"), "\n".join(rows)))
         syl = b.get("syllabus_md") or ""
         if syl.strip():
-            ci.append(f"## Syllabus\n*[View on Canvas]({ORIGIN}/courses/{self.cid}/assignments/syllabus)*\n\n{demote(syl)}".rstrip())
+            ci.append(join_text("## Syllabus", self.where(f"{ORIGIN}/courses/{self.cid}/assignments/syllabus"), tidy(syl)))
         self.special("course_info", "1 Course Info", "00 Course Info", ci, kind="part")
 
         anns = sorted(b.get("announcements") or [], key=lambda a: a.get("posted_at") or "", reverse=True)
         ann_secs = []
         for a in anns:
-            att = "".join(f"\n- [](FILE:{f})" for f in a.get("attachments", []))
-            ann_secs.append(f"## {self.title_h2(a['title'])}\n*Posted {fmt_dt(a['posted_at'])}" + (f" by {a['author']}" if a.get("author") else "")
-                            + f"  |  [View on Canvas]({a['html_url']})*\n\n{demote(a.get('message_md') or '')}"
-                            + (f"\n\n**Attachments:**{att}" if att else ""))
+            ann_secs.append(join_text(f"## {self.title_h2(a['title'])}", self.where(a["html_url"], a.get("author"), fmt_day(a.get("posted_at"))),
+                                      tidy(a.get("message_md")), self.attached(a)))
         self.special("announcements", "1 Course Info", "Announcements", ann_secs or ["*No announcements on Canvas.*"])
 
         inbox = sorted(b.get("inbox") or [], key=lambda c: c.get("last_at") or "", reverse=True)
@@ -1282,17 +1362,16 @@ class Planner:
             for cv in inbox:
                 msgs = []
                 for m in cv.get("messages") or []:
-                    txt = re.sub(r"\n", "\n> ", (m.get("body") or "").strip())
+                    txt = re.sub(r"\n", "\n> ", tidy(m.get("body")))
                     att = "".join(f"\n> - [](FILE:{f})" for f in m.get("attachments") or [])
-                    msgs.append(f"> **{m.get('author') or 'Unknown'}**{' (staff)' if m.get('staff') else ''} · {fmt_dt(m.get('created_at'))}\n> {txt}{att}")
+                    msgs.append(f"> **{m.get('author') or 'Unknown'}**{' (staff)' if m.get('staff') else ''} · {fmt_day(m.get('created_at'))}\n> {txt}{att}")
                 secs.append(f"## {self.title_h2(cv.get('subject'))}\n\n" + "\n\n".join(msgs))
-            self.special("inbox", "1 Course Info", "Inbox", secs or ["*No Inbox messages from teaching staff for this unit.*"],
-                         lead="Canvas Inbox conversations for this unit that include a message from teaching staff. easel reads them without marking them as read.")
+            self.special("inbox", "1 Course Info", "Inbox", secs or ["*No Inbox messages from teaching staff for this unit.*"])
 
         xp = sorted(b.get("extra_pages") or [], key=lambda p: (not p.get("front_page"), (p.get("title") or "").lower(), p.get("page_url") or ""))
         if xp:
             self.special("other_pages", "1 Course Info", "Pages not in any module",
-                         [self.sec_page(p) + ("\n\n*This is the course home page.*" if p.get("front_page") else "") for p in xp])
+                         [self.sec_page(p) for p in xp])
         xd = sorted(b.get("extra_discussions") or [], key=lambda d: (d.get("posted_at") or "", d.get("id") or 0))
         if xd:
             for d in xd:
@@ -1302,24 +1381,19 @@ class Planner:
         if xf:
             xf.sort(key=lambda f: (b["files"][f].get("display_name") or "").lower())
             self.special("course_files", "1 Course Info", "Course files not linked anywhere",
-                         ["## Files\n\nThese files are in the course Files area on Canvas. No module, page or announcement links to them.\n"
-                          + "".join(f"\n- [](FILE:{f})" for f in xf)])
+                         ["## Files\n\n" + "\n".join(f"- [](FILE:{f})" for f in xf)])
 
         for a in sorted(b.get("assignments") or [], key=asg_order):
             if a.get("published") is False:
                 continue
             s = a.get("submission") or {}
             code, _ = self.status_of(a)
-            fm = {"easel": "assessment", "unit": self.u.code, "canvas": a["html_url"]}
+            fm = {"easel": "assessment"}
             if a.get("due_at"):
                 fm["due"] = (parse_dt(a["due_at"]) or NOW).strftime("%Y-%m-%d %H:%M")
-            if isinstance(a.get("points_possible"), (int, float)):
-                fm["points"] = a["points_possible"]
             fm["status"] = code
             if s.get("score") is not None:
                 fm["score"] = s["score"]
-            if s.get("submitted_at"):
-                fm["submitted"] = (parse_dt(s["submitted_at"]) or NOW).strftime("%Y-%m-%d %H:%M")
             note = {"key": f"asg:{a['id']}", "kind": "assessment", "dir": "2 Assessments", "asg_id": a["id"],
                     "title": a["name"].strip(), "source": a["name"].strip(), "module_ids": [], "slugs": set(), "nums": None,
                     "count": 1, "secs": self.assessment_parts(a), "fm": fm,
@@ -1327,27 +1401,16 @@ class Planner:
             self.asg_note[a["id"]] = note
             self.notes.append(note)
 
-        self.special("grades", "2 Assessments", "Grades", self.grades_secs(), fm_extra=self.grades_fm(), kind="part")
+        self.special("grades", "2 Assessments", "Grades", self.grades_secs(), kind="part")
         return self
 
-    def special(self, key, d, title, secs, lead=None, fm_extra=None, kind="sec"):
-        body = [("lead", lead)] if lead else []
+    def special(self, key, d, title, secs, kind="sec"):
         self.notes.append({"key": key, "kind": "special", "dir": d, "title": title, "source": title, "module_ids": [],
                            "slugs": set(), "nums": None, "count": len(secs),
-                           "secs": body + [(kind, s) for s in secs],
-                           "fm": {"easel": key.replace("_", "-"), "unit": self.u.code, **(fm_extra or {})}})
+                           "secs": [(kind, s) for s in secs] + self.page_links(),
+                           "fm": {"easel": key.replace("_", "-")}})
 
     # ---- the Grades note
-    def grades_fm(self):
-        cur = self.grades.total()
-        fm = {}
-        if cur is not None:
-            fm["estimate"] = pct(cur)
-            band = band_of(self.scheme, cur)
-            if band:
-                fm["band"] = band
-        return fm
-
     def grades_secs(self):
         G, sc = self.grades, self.scheme
         hidden = (self.b.get("course") or {}).get("hide_final_grades")
@@ -1355,33 +1418,28 @@ class Planner:
         floor = G.total(fill=0.0, empty_fill=0.0)
         ceil = G.total(fill=1.0, empty_fill=1.0)
         out = []
-        note = ("Canvas hides the unit total from students in this unit. " if hidden else "") + \
-            ("The figures below are easel's calculation from your released marks and the weights on the Canvas Grades tab, "
-             "including drop rules. Canvas and your unit outline decide your real result.")
-        head = [f"> [!note] {note}"]
-        if G.unsupported:
-            head.append("> [!warning] Canvas uses a grading rule easel does not know, so the figures below are not reliable: " + "; ".join(G.unsupported) + ".")
-        if cur is not None:
-            band = band_of(sc, cur)
-            head.append(f"> [!success] Average on marked work so far: **{pct(cur)}**" + (f" · {band}" if band else ""))
-        else:
-            head.append("> [!info] No marks released yet.")
-        out.append("\n\n".join(head))
+        facts = []
         if floor is not None and ceil is not None and G.has_unmarked():
-            out.append(f"## Where you stand\n\n- Secured already, if you score zero on everything left: **{pct(floor)}**\n"
-                       f"- Highest still possible: **{pct(ceil)}**")
+            facts += [f"Secured so far: **{pct(floor)}**", f"Highest still possible: **{pct(ceil)}**"]
+        facts.append("easel's estimate" + (". Canvas hides the unit total" if hidden else "") + ". Your unit outline decides the real result.")
+        band = band_of(sc, cur) if cur is not None else None
+        head = [(f"> [!success] {pct(cur)} on marked work" + (f" · {band}" if band else "") if cur is not None else "> [!info] No marks released yet") +
+                "\n" + "\n".join(f"> - {x}" for x in facts)]
+        if G.unsupported:
+            head.append("> [!warning] These figures are not reliable\n> Canvas uses a grading rule easel does not know: " + "; ".join(G.unsupported) + ".")
+        out.append("\n\n".join(head))
         if sc and G.has_unmarked() and floor is not None:
-            rows = ["| Grade | Needs | You need on the remaining work |", "| --- | --- | --- |"]
+            rows = ["| Grade | Unit total | Average you need on the rest |", "| --- | --- | --- |"]
             for name, v in sc["data"]:
                 if v <= 0:
                     continue
                 n = G.need(v)
-                txt = "already secured" if n == "secured" else "out of reach" if n == "out of reach" else (f"about {pct(n)}" if n is not None else "n/a")
+                txt = "already secured" if n == "secured" else "out of reach" if n == "out of reach" else (pct(n) if n is not None else "n/a")
                 rows.append(f"| {cell(name)} | {pct(v)} | {txt} |")
-            out.append(f"## What you need\n\nGrade scale: {sc['title']} (from {sc['source']}). \"You need\" assumes the same score on every remaining task.\n\n" + "\n".join(rows))
+            out.append("## What you need\n\n" + "\n".join(rows) + ("" if sc["source"] == "Canvas" else f"\n\nGrade scale: {sc['title']} (from {sc['source']})."))
         elif not sc:
-            out.append("## What you need\n\nCanvas does not show this unit's grade scale. Tell easel your university's scale once and this section fills in.")
-        rows = ["| Group | Weight | Marked | Your marks | Counted | Group average |", "| --- | --- | --- | --- | --- | --- |"]
+            out.append("## What you need\n\nCanvas shows no grade scale for this unit. Tell easel your university's scale once to fill this in.")
+        rows = ["| Group | Weight | Marked | Your marks | Average |", "| --- | --- | --- | --- | --- |"]
         for grp in G.groups:
             e, p = G.group_result(grp, None)
             marked = sum(1 for it in grp["items"] if it["score"] is not None)
@@ -1393,41 +1451,37 @@ class Planner:
                 rule.append(f"drops lowest {r['drop_lowest']}")
             if r.get("drop_highest"):
                 rule.append(f"drops highest {r['drop_highest']}")
-            name = cell(grp["g"].get("name")) + (f" ({', '.join(rule)})" if rule else "")
+            name = cell(plain_name(grp["g"].get("name"))) + (f" ({', '.join(rule)})" if rule else "")
             weight = f"{pts(grp['weight'])}%" if G.weighted else "by points"
-            counted = f"{pts(e)} / {pts(p)}" if (e, p) != (raw_e, raw_p) else "all"
-            rows.append(f"| {name} | {weight} | {marked} of {len(grp['items'])} | {pts(raw_e)} / {pts(raw_p)} | {counted} | {pct(e / p) if p else '-'} |")
+            counted = f"{pts(raw_e)} / {pts(raw_p)}" + (f", {pts(e)} / {pts(p)} counted" if (e, p) != (raw_e, raw_p) else "") if marked and raw_p else ""
+            rows.append(f"| {name} | {weight} | {marked} of {len(grp['items'])} | {counted} | {pct(e / p) if p else ''} |")
         dropped_names = []
         for grp in G.groups:
             for aid in G.dropped(grp):
                 a = self.asg.get(aid)
                 if a:
-                    dropped_names.append(f"[{lbl(a['name'])}](NOTE:asg:{aid})")
-        out.append("## By group\n\n" + ("Canvas weights the unit total by group." if G.weighted else "Canvas adds up points across all assessments.")
-                   + " Extra credit with 0 points possible adds to your marks. easel does not read grading periods; if your unit weights them, Canvas's total can differ."
-                   + "\n\n" + "\n".join(rows) + (("\n\nDropped by the group rules today: " + ", ".join(dropped_names) + ".") if dropped_names else ""))
+                    dropped_names.append(f"[{lbl(plain_name(a['name']))}](NOTE:asg:{aid})")
+        out.append("## By group\n\n" + "\n".join(rows) + (("\n\nDropped: " + ", ".join(dropped_names) + ".") if dropped_names else ""))
         checks = []
         for a in sorted(self.b.get("assignments") or [], key=asg_order):
             m = re.search(r"\((\d+(?:\.\d+)?)\s*%\)", a.get("name") or "")
             w = G.weight_of(a)
             if m and w is not None and abs(float(m.group(1)) / 100 - w) > 0.01:
-                checks.append(f"| [{lbl(a['name'])}](NOTE:asg:{a['id']}) | {m.group(1)}% | {pct(w)} |")
+                checks.append(f"| [{lbl(plain_name(a['name']))}](NOTE:asg:{a['id']}) | {m.group(1)}% | {pct(w)} |")
         if checks:
-            out.append("## Check the weights\n\nThese names state a weight that differs from the weight Canvas calculates from points and group "
-                       "weights. easel's figures above follow Canvas. Your unit outline decides which one counts.\n\n"
+            out.append("## Check the weights\n\nThe weight in these names differs from the one Canvas uses. The figures above follow Canvas.\n\n"
                        "| Assessment | Name says | Canvas counts it as |\n| --- | --- | --- |\n" + "\n".join(checks))
-        rows = ["| Assessment | Due | Status | Mark | % |", "| --- | --- | --- | --- | --- |"]
-        for a in sorted(self.b.get("assignments") or [], key=asg_order):
-            if a.get("published") is False:
-                continue
-            s = a.get("submission") or {}
-            code, label = self.status_of(a)
-            p = a.get("points_possible")
-            mark = mark_text(a)
-            frac = pct(s["score"] / p) if s.get("score") is not None and isinstance(p, (int, float)) and p else ""
-            rows.append(f"| [{lbl(a['name'])}](NOTE:asg:{a['id']}) | {fmt_date(a.get('due_at')) or 'no date'} | {label} | {mark} | {frac} |")
-        out.append("## Every assessment\n\n" + "\n".join(rows))
+        out.append("## Every assessment\n\n" + self.assessment_table())
         return out
+
+    def assessment_table(self):
+        rows = ["| Assessment | Due | Result |", "| --- | --- | --- |"]
+        shown = [a for a in sorted(self.b.get("assignments") or [], key=asg_order) if a.get("published") is not False]
+        one_year = len({parse_dt(a["due_at"]).year for a in shown if parse_dt(a.get("due_at"))}) == 1
+        for a in shown:
+            due = fmt_date(a.get("due_at")) or ""
+            rows.append(f"| [{lbl(plain_name(a['name']))}](NOTE:asg:{a['id']}) | {due[:-5] if one_year and parse_dt(a.get('due_at')) else due} | {self.result_line(a, points=False)} |")
+        return "\n".join(rows) if len(rows) > 2 else ""
 
     # ---- choose paths (keep existing names)
     def assign_paths(self):
@@ -1731,6 +1785,16 @@ class Planner:
                     prev.get("posted_at") != c.get("posted_at") or (recent and stale_check) or (failed and stale_check):
                 keys.append(c["key"])
         return keys
+
+
+# The colour of the box that says how an assessment stands.
+CALLOUT = {"marked": "success", "submitted": "info", "missing": "warning", "overdue": "warning", "excused": "note", "no-submission": "note"}
+# Canvas's own names for the standard roles. A university's role names stay as they are.
+ROLES = {"TeacherEnrollment": "Teacher", "TaEnrollment": "Teaching assistant", "DesignerEnrollment": "Designer"}
+
+
+def role_names(roles):
+    return sorted({ROLES.get(r, r) for r in roles or []})
 
 
 def plain_rubric(s):
@@ -2189,18 +2253,9 @@ def resolve_links(text, note_dir: Path, planner: Planner, received):
 def note_body(note):
     if note.get("body") is not None:
         return note["body"]
-    parts, prev = [], None
-    for kind, s in note["secs"]:
-        if not s:
-            continue
-        if parts and prev == "sec" and kind == "sec":
-            parts.append("\n\n---\n\n")
-        elif parts:
-            parts.append("\n\n")
-        parts.append(s)
-        prev = kind
-    body = "".join(parts) if parts else "*Nothing published on Canvas yet.*"
-    return f"# {note['title']}\n\n{body.rstrip()}\n"
+    # Obsidian and most apps show the file's name as the title. The note repeats the name only when Canvas has a longer one.
+    full = "" if norm(plain_name(note["title"])) == norm(plain_name(Path(note["path"]).stem)) else f"**{note['title']}**"
+    return (join_text(full, *[s for _, s in note["secs"]]) or "*Nothing published on Canvas yet.*").rstrip() + "\n"
 
 
 def render_fm(items, user_blocks, updated):
@@ -2476,33 +2531,30 @@ def write_index(unit, planner, last_update_lines):
     T, b, P = unit.target, unit.bundle, planner
     c = b["course"]
     lines = []
-    fm = {"easel": "unit", "unit": unit.code, "canvas": f"{ORIGIN}/courses/{c['id']}", "term": c.get("term")}
+    fm = {"easel": "unit"}
     upcoming = sorted((a for a in b.get("assignments") or [] if a.get("published") is not False and P.status_of(a)[0] in ("todo",)
                        and parse_dt(a.get("due_at")) and parse_dt(a["due_at"]) >= NOW), key=lambda a: a["due_at"])
-    status = week_status(P)
+    cur = P.grades.total()
+    band = band_of(P.scheme, cur) if cur is not None else None
+    facts = []
     if upcoming:
         a = upcoming[0]
-        status += f" Next due: [{lbl(a['name'])}](NOTE:asg:{a['id']}), {fmt_day(a['due_at'])} ({relative_days(a['due_at'])})."
-    lines.append(f"# {c['name']}\n\n> [!info] {status}")
-    cur = P.grades.total()
-    if cur is not None:
-        band = band_of(P.scheme, cur)
-        lines.append(f"**Average on marked work (easel's estimate):** {pct(cur)}" + (f" · {band}" if band else "") + " · [Grades](NOTE:grades)")
-    rows = ["| Assessment | Due | Status | Mark |", "| --- | --- | --- | --- |"]
-    for a in sorted(b.get("assignments") or [], key=asg_order):
-        if a.get("published") is False:
-            continue
-        s = a.get("submission") or {}
-        rows.append(f"| [{lbl(a['name'])}](NOTE:asg:{a['id']}) | {fmt_date(a.get('due_at')) or 'no date'} | {P.status_of(a)[1]} | {mark_text(a)} |")
-    if len(rows) > 2:
-        lines.append("## Assessments\n\n" + "\n".join(rows))
-    for d, title in (("3 Weeks", "Weeks"), ("1 Course Info", "Course info"), ("2 Assessments", "Assessment notes and modules")):
+        facts.append(f"Next due: [{lbl(plain_name(a['name']))}](NOTE:asg:{a['id']}), {fmt_day(a['due_at'])}")
+    facts += [week_status(P), " · ".join(["[Grades](NOTE:grades)", f"[Canvas]({ORIGIN}/courses/{c['id']})"] + ([c["term"]] if c.get("term") else []))]
+    lines.append(f"# {unit.code} {plain_name(c['name'])}\n\n" +
+                 (f"> [!success] {pct(cur)} on marked work" + (f" · {band}" if band else "") if cur is not None else "> [!info] No marks released yet") +
+                 "\n" + "\n".join(f"> - {x}" for x in facts))
+    table = P.assessment_table()
+    if table:
+        lines.append("## Assessments\n\n" + table)
+    for d, title in (("3 Weeks", "Weeks"), ("1 Course Info", "Course info"), ("2 Assessments", "About the assessments")):
         ns = [n for n in P.notes if Path(n["path"]).parent.name == d and n["kind"] != "assessment"]
         if not ns:
             continue
         ns.sort(key=lambda n: Path(n["path"]).name)
-        lines.append(f"## {title}\n\n" + "\n".join(f"- [{lbl(Path(n['path']).stem)}](NOTE:{n['key']})" + (f" · {n['count']} items" if n['kind'] in ('week', 'module') else "")
+        lines.append(f"## {title}\n\n" + "\n".join(f"- [{lbl(Path(n['path']).stem)}](NOTE:{n['key']})"
                                                      for n in ns))
+    last_update_lines = [re.sub(r"; average on marked work [^;]*$", "", x) for x in last_update_lines]
     if last_update_lines:
         lines.append("## Last update\n\n" + "\n".join(f"- {x}" for x in last_update_lines))
     path = index_path(unit)
@@ -3225,6 +3277,7 @@ def full_report(unit, changes):
          f"notes: {len(P.notes)} ({len(res.get('new', []))} new, {len(res.get('written', []))} updated) | words {sum(words(chr(10).join(s for _, s in n['secs'] if s)) for n in P.notes):,}",
          f"files: {len(unit.received)} downloaded, {acts.get('reuse', 0)} already here, {len(unit.failed)} failed, {acts.get('locked', 0)} locked, {acts.get('dead', 0)} gone from Canvas, "
          f"{acts.get('image', 0)} images and {acts.get('media', 0)} video, audio or large files left as Canvas links"]
+    L.append("grades: easel does not read grading periods; if the unit weights them, Canvas's total can differ from the estimate")
     if res.get("written") and len(res["written"]) <= 12:
         L.append("notes updated: " + ", ".join(res["written"]))
     tr = res.get("transcripts") or {}

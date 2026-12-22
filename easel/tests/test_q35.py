@@ -197,11 +197,11 @@ class Q35(unittest.TestCase):
         base.run_unit(three_pages(), self.root)
         note = self.T() / "3 Weeks" / "Week 01 - Basics.md"
         text = note.read_text(encoding="utf-8")
-        text = text.replace("# Week 01 - Basics\n", "# Week 01 - Basics\n\nRead before the tutorial.\n", 1)
+        text = text.replace("## Alpha\n", "Read before the tutorial.\n\n## Alpha\n", 1)
         text = text.replace("Beta text.", "Beta text.\n\n> [!warning] Gen AI\n> Allowed in A2 (email from the coordinator).")
         text = text.replace("updated:", "tags: [exam]\nupdated:", 1)
         note.write_text(text, encoding="utf-8")
-        mine_top, mine_beta = text[text.index("# Week 01"):text.index("## Alpha")], section(text, "## Beta")
+        mine_top, mine_beta = "\nRead before the tutorial.\n\n## Alpha\n", section(text, "## Beta")
         u = base.run_unit(three_pages(a="Alpha changed on Canvas.", b="Beta changed on Canvas."), self.root)
         out = note.read_text(encoding="utf-8")
         self.assertIn("Alpha changed on Canvas.", out)
@@ -224,12 +224,12 @@ class Q35(unittest.TestCase):
     def test_edit_before_the_first_heading_counts(self):
         base.run_unit(three_pages(), self.root)
         note = self.T() / "3 Weeks" / "Week 01 - Basics.md"
-        text = note.read_text(encoding="utf-8").replace("# Week 01 - Basics\n", "# Week 01 - Basics\n\nMy summary of the week.\n", 1)
+        text = note.read_text(encoding="utf-8").replace("## Alpha\n", "My summary of the week.\n\n## Alpha\n", 1)
         note.write_text(text, encoding="utf-8")
         u = base.run_unit(three_pages(c="Gamma changed on Canvas.", name="Week 1: Basics renamed"), self.root)
         out = note.read_text(encoding="utf-8")
-        self.assertIn("# Week 01 - Basics\n\nMy summary of the week.\n", out)
-        self.assertNotIn("# Week 01 - Basics renamed", out)
+        self.assertIn("---\n\nMy summary of the week.\n\n## Alpha\n", out)
+        self.assertNotIn("Basics renamed", out)
         self.assertIn("Gamma changed on Canvas.", out)
         self.assertEqual(u.result["clash"], {note.name: ["the text before the first heading"]})
 

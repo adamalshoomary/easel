@@ -1,28 +1,23 @@
 ---
 easel: assessment
-unit: EAS101
-canvas: "http://127.0.0.1:PORT/courses/40123/assignments/2001"
 due: "2026-08-21 13:59"
-points: 20
 status: marked
 score: 16
-submitted: "2026-08-20 09:12"
 updated: YYYY-MM-DD
 ---
 
-# EAS101 Assessment 1: Study plan (40%)
-
-> [!info] Due Fri 21 Aug 2026, 13:59 (WHEN) · 20 points · group: Assessment 1, 40% of the unit · this task: about 40% of the unit · submit as: online upload
-> [View on Canvas](http://127.0.0.1:PORT/courses/40123/assignments/2001)
-
-> [!success] Marked: **16 / 20** (80%) · marked 2 Sep 2026
-> Class: mean 15.4, from 9 to 20 out of 20
+> [!success] 16 / 20 (80%)
+> - Due Fri 21 Aug 2026, 13:59
+> - Submitted Thu 20 Aug 2026, 09:12, marked 2 Sep 2026
+> - Class average 15.4, from 9 to 20
+> - About 40% of the unit, in Assessment 1 (40%)
+> - [Canvas](http://127.0.0.1:PORT/courses/40123/assignments/2001)
 
 ## Brief
 
 Write a four-week study plan for this unit. Use the [note template](../Files/Week%2002/Cornell%20note%20template.docx) · [text](../Files/Week%2002/Document%20text/Cornell%20note%20template.md) for your weekly notes.
 
-#### Submission
+### Submission
 
 Upload one PDF.
 
@@ -63,14 +58,13 @@ The plan fits a real week.
 
 ## Your submission
 
-**Submitted:** 2026-08-20 09:12 UTC (attempt 1)
 - [study-plan.pdf](../Files/Assessment%201%20-%20Study%20plan%20%2840%25%29/Your%20submission/study-plan.pdf)
 
 ## Feedback
 
 ### Comments
 
-> **Sam Tutor** · 2026-09-02 01:31 UTC
+> **Sam Tutor** · Wed 2 Sep 2026, 01:31
 > Clear plan.
 > Add a weekly review slot.
 
