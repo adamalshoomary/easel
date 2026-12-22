@@ -2165,7 +2165,7 @@ class SavedSignIn(unittest.TestCase):
             finally:
                 chrome.close()
             self.assertIsNotNone(chrome.proc.poll())
-            # A program that ends without closing Chrome leaves no Chrome: Chrome stops when its pipe closes.
+            # A program that ends without closing Chrome leaves no Chrome: it stops when its pipe closes, or on Linux when its parent ends.
             code = ("import sys, time; sys.path.insert(0, %r); import easel; from pathlib import Path; "
                     "c = easel.Chrome(Path(%r), Path(%r)); easel.Tab(c); print(c.proc.pid, flush=True); time.sleep(120)"
                     % (str(SCRIPTS), str(exe), str(profile)))

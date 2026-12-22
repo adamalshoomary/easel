@@ -171,6 +171,8 @@ class WholeCommand(unittest.TestCase):
             self.assertEqual(r.returncode, 0, "Ctrl-C could not be sent: " + r.stdout + r.stderr)
         else:
             os.kill(p.pid, signal.SIGINT)
+        # easel looks for the cancel twice a second. Canvas's answer stays held meanwhile, or a fast run finishes first.
+        time.sleep(2)
 
     # ---------------------------------------------------------------- notes
     def notes(self):

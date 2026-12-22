@@ -5394,6 +5394,20 @@ def linux_password_store():
     return None
 
 
+def linux_parent_death():
+    """Return a call for a new child program on Linux: the system ends the child when easel ends, also after a forced
+    stop. Chrome 158 on Linux keeps running when its pipe closes (2026-12-22). Other systems need no call."""
+    if not sys.platform.startswith("linux"):
+        return lambda: None
+    import ctypes
+    import signal
+    try:
+        prctl = ctypes.CDLL(None).prctl
+    except (OSError, AttributeError):
+        return lambda: None
+    return lambda: prctl(1, int(signal.SIGTERM), 0, 0, 0)        # 1 is PR_SET_PDEATHSIG
+
+
 class Chrome:
     """Google Chrome on easel's own profile, controlled over the DevTools pipe.
 
@@ -5426,8 +5440,10 @@ class Chrome:
                 self.proc = subprocess.Popen(args, startupinfo=si, close_fds=True, creationflags=0x00000200, **quiet)
             else:
                 import fcntl
+                die_with_parent = linux_parent_death()
 
                 def child():
+                    die_with_parent()
                     a = fcntl.fcntl(to_r, fcntl.F_DUPFD, 10)
                     b = fcntl.fcntl(from_w, fcntl.F_DUPFD, 10)
                     os.dup2(a, 3)
