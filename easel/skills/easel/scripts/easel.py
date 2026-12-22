@@ -68,8 +68,7 @@ except Exception:
     pass
 
 ORIGIN = "https://canvas.example.edu"      # replaced by --canvas or a unit's manifest
-TZ = datetime.now().astimezone().tzinfo    # this computer's time zone
-NOW = datetime.now(TZ)
+NOW = datetime.now().astimezone()          # in this computer's time zone
 TODAY = NOW.strftime("%Y-%m-%d")
 MANAGED = ["1 Course Info", "2 Assessments", "3 Weeks", "Files"]
 MANAGED_TOP = set(MANAGED) | {".easel", ".canvas-manifest.json"}
@@ -118,11 +117,16 @@ def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def local_time(d):
+    """A time on this computer's clock, with the offset of its own day: daylight saving changes the offset (Q47)."""
+    return d.astimezone()
+
+
 def parse_dt(iso):
     if not iso:
         return None
     try:
-        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(TZ)
+        return local_time(datetime.fromisoformat(str(iso).replace("Z", "+00:00")))
     except Exception:
         return None
 
@@ -540,6 +544,7 @@ class Unit:
         self.code, self.root = code.upper(), root
         self.target = target
         self.old, self.manifest_mtime, self.old_format = load_manifest(target) if target else ({}, 0.0, 0)
+        self.index_note = None         # INDEX.md as this run wrote it
         self.mode = "update" if target and all((target / d).is_dir() for d in MANAGED[:3]) else "full"
         self.bundle = None
         self.plan = None
@@ -952,7 +957,7 @@ class Planner:
         lock = self.locked(it)
         if not lock:
             return tidy(it.get("body_md"))
-        return join_text(lock, tidy(own_text(it)))
+        return join_text(lock, it.get("note_md") or tidy(own_text(it)))
 
     @staticmethod
     def title_h2(title):
@@ -1002,6 +1007,8 @@ class Planner:
     def replies_md(self, it):
         rp = it.get("replies") or {}
         ents = rp.get("entries") or []
+        if it.get("replies_note") and not ents:
+            return it["replies_note"]
         if not ents:
             return "" if rp.get("status") in (None, 200) else f"*Replies not visible to you on Canvas (HTTP {rp['status']}).*"
         out = [f"### Replies ({len(ents)})"]
@@ -1036,6 +1043,8 @@ class Planner:
         """The student's own attempts at a classic quiz: score, each question, and whether the answer was right."""
         x = it.get("attempts") or {}
         q = it.get("quiz") or {}
+        if it.get("attempts_note"):
+            return f"{level} Your attempts\n\n{it['attempts_note']}"
         if not x:
             return ""
         if x.get("status") not in (None, 200):
@@ -1223,7 +1232,7 @@ class Planner:
         lock = f"*Locked on Canvas: {re.sub(r'<[^>]+>', '', a['lock_explanation'])}*" if a.get("locked") and a.get("lock_explanation") else ""
         if a.get("kept_locked"):
             lock = self.locked(a) or ""
-        body = tidy(a.get("description_md"))
+        body = a.get("note_md") or tidy(a.get("description_md"))
         if a.get("is_quiz_lti"):
             body = ("*New Quiz: Canvas does not let students read the questions or answers through its API. Open it on Canvas.*" + ("\n\n" + body if body else ""))
         secs.append("## Brief\n\n" + (lock + ("\n\n" if lock and body else "") + body if (lock or body) else "*No description on Canvas.*"))
@@ -2380,6 +2389,36 @@ def sections_differ(cur_gen, gen):
     return [k for k in new if cur.get(k) != new[k]] + [k for k in cur if k not in new]
 
 
+def recorded_paths(unit):
+    """Each path that the last run's record names, below the unit folder."""
+    m, out = unit.old, []
+    for k in ("notes", "files", "texts", "transcripts"):
+        v = m.get(k) or []
+        out += [x.get("path") for x in (v.values() if isinstance(v, dict) else v) if isinstance(x, dict)]
+    out += [x.get("pdf") for x in (m.get("feedback") or {}).values() if isinstance(x, dict)]
+    return [x for x in out if isinstance(x, str)]
+
+
+def easel_links(text, unit, rel):
+    """The text with each local link as easel writes it. Obsidian cuts such links to file names when a folder moves (Q48).
+    The caller compares the hash with the record: only easel's own untouched text gives the same hash."""
+    T, by_name = unit.target, {}
+    for x in recorded_paths(unit):
+        by_name.setdefault(x.rsplit("/", 1)[-1], []).append(x)
+
+    def back(m):
+        target = m.group(2) or m.group(3)
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("#"):
+            return m.group(0)
+        shown = urllib.parse.unquote(target).replace("\\", "/")
+        found = by_name.get(shown.rsplit("/", 1)[-1])
+        if not found:
+            return m.group(0)
+        best = next((x for x in found if ("/" + shown).endswith("/" + x)), found[0])
+        return "](" + link_path((T / rel).parent, T / best) + ")"
+    return LOCAL_LINK.sub(back, text)
+
+
 def write_note(unit, planner, note, received, old_sha, legacy_sha, was_edited=False, no_record_ok=False, parts=None):
     """Write one note. Keep the student's frontmatter keys and the text under My notes.
     With a section record (`parts`), a section the student changed stays theirs, and easel writes the Canvas text into the others (Q35).
@@ -2415,6 +2454,12 @@ def write_note(unit, planner, note, received, old_sha, legacy_sha, was_edited=Fa
             edited = sha(cur_gen) != sha(gen)
         if edited and merged is None and edit_norm(cur_gen) == edit_norm(gen):
             edited = False      # only link paths or easel's relative dates differ: the note matches Canvas (5.1.0)
+        if edited and merged is None and old_sha is not None:
+            # No section record, from 5.0.0 or older. With easel's own links back in place, the text is what easel wrote (Q48).
+            was = Path(note.get("from") or path).relative_to(unit.target).as_posix()
+            if sha(easel_links(cur_gen, unit, was)) == old_sha:
+                edited = False
+                unit.result.setdefault("freed", []).append(path.name)
         if edited and unit.reset_edited:
             keep = unit.target / ".easel" / "backups" / f"edited-{TODAY}" / path.relative_to(unit.target)
             keep.parent.mkdir(parents=True, exist_ok=True)
@@ -2527,6 +2572,62 @@ def index_path(unit):
     return p
 
 
+# The one line under Last update, as easel writes it.
+OWN_UPDATE = re.compile(r"## Last update\n\n- \d{4}-\d\d-\d\d: (?:INCOMPLETE, |no changes on Canvas|marks released: |changed: |updated: |first run: |"
+                        r"annotated feedback saved |\d+ (?:new announcement|other module|transcript|deck))[^\n]*\n*")
+
+
+# Each line of an index as 4.0.0 to 5.1.0 wrote it, apart from its title and its links.
+OWN_INDEX = re.compile(r"> \[!info\] .*|\*\*Average on marked work \(easel's estimate\):\*\* .*|"
+                       r"## (?:Assessments|Weeks|Course info|Assessment notes and modules|Last update)|"
+                       r"\| Assessment \| Due \| Status \| Mark \||\| --- \| --- \| --- \| --- \|")
+OWN_ROW = re.compile(r"(?:\| |- )\[(?:[^\]\\]|\\.)*(\]\(.+\.md>?\))(?: \|[^|]*\|[^|]*\|[^|]*\|| · \d+ items)?")
+
+
+def index_untouched(text, unit):
+    """Whether each line of an old index is one that easel writes, with a link to a note it recorded (Q48)."""
+    notes = {n.get("path", "").rsplit("/", 1)[-1] for n in unit.old.get("notes", [])}
+    sections = note_sections(text)
+    for k, t in sections:
+        if k == "## Last update":
+            if not OWN_UPDATE.fullmatch(t):
+                return False
+            continue
+        for line in t.split("\n"):
+            row = OWN_ROW.fullmatch(line)
+            if row:
+                link = LOCAL_LINK.fullmatch(row.group(1))
+                target = link and urllib.parse.unquote(link.group(2) or link.group(3)).rsplit("/", 1)[-1]
+                if target not in notes:
+                    return False
+            elif line.strip() and line != f"# {unit.old.get('course_name')}" and not OWN_INDEX.fullmatch(line):
+                return False
+    return sections[-1][0] == "## Last update"
+
+
+def repair_index_record(unit, path, prev):
+    """The record of INDEX.md, without a false edit. Up to 5.1.0, a run that also saved marked feedback took easel's own
+    Last update line for the student's (Q49). Up to 5.0.0, the whole index then stopped (Q48).
+    A copy of the index goes to .easel/backups first."""
+    if version_tuple(unit.old.get("easel")) > (5, 1, 0) or not path.exists():
+        return prev
+    text = split_my_notes(split_frontmatter(read_text(path))[1])[0]
+    parts, fixed = prev.get("parts"), None
+    if parts and prev.get("edited"):
+        for k, t in note_sections(text):
+            if k == "## Last update" and OWN_UPDATE.fullmatch(t) and parts.get(sha(k)) != sec_sha(t):
+                fixed = {**prev, "parts": {**parts, sha(k): sec_sha(t)}}
+    elif not parts and prev.get("sha") not in (None, sha(text)) and index_untouched(text, unit):
+        fixed = {**prev, "sha": sha(text), "edited": False}
+    if not fixed:
+        return prev
+    keep = unit.target / ".easel" / "backups" / f"edited-{TODAY}" / path.name
+    if not keep.exists():
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(lp(path), lp(keep))
+    return fixed
+
+
 def write_index(unit, planner, last_update_lines):
     T, b, P = unit.target, unit.bundle, planner
     c = b["course"]
@@ -2561,18 +2662,24 @@ def write_index(unit, planner, last_update_lines):
     note = {"key": "index", "kind": "index", "title": c["name"], "secs": [], "path": path, "fm": fm, "module_ids": [], "count": 0,
             "body": resolve_links("\n\n".join(lines) + "\n", T, P, unit.received)}
     prev = next((n for n in unit.old.get("notes", []) if n.get("key") == "index"), None)
+    if unit.index_note:                    # the feedback step writes the index again: compare with this run's own text (Q49)
+        prev = {**unit.index_note, "sha": unit.index_note.get("gen_sha")}
+    elif prev:
+        prev = repair_index_record(unit, path, prev)
     old_sha = prev.get("sha") if prev else None
     if "index" in unit.frozen and path.exists():
         note["gen_sha"], note["edited"], note["parts"] = old_sha, bool(prev and prev.get("edited")), (prev or {}).get("parts")
         unit.result.setdefault("frozen", []).append(path.name)
         unit.result["index"] = "frozen"
+        unit.index_note = note
         return note
     st = write_note(unit, P, note, unit.received, old_sha, None, bool(prev and prev.get("edited")), no_record_ok=prev is None,
                     parts=(prev or {}).get("parts"))
     res = unit.result
     res["index"] = st          # the index changes on most runs (its Last update line), so it stays out of "written"
-    if note.get("edited"):
-        res.setdefault("edited", []).append(path.name)
+    unit.index_note = note
+    if note.get("edited") and path.name not in res.setdefault("edited", []):
+        res["edited"].append(path.name)
     if path.name != "INDEX.md" and (T / "INDEX.md").exists():
         res["own_index"] = True
     return note
@@ -3358,6 +3465,8 @@ def full_report(unit, changes):
     L += ["  not linked " + x for x in orphans[:20]] + ([f"  ... {len(orphans) - 20} more"] if len(orphans) > 20 else [])
     L += ["  YOUR FILE CHANGED " + x for x in changed_user[:20]]
     # Q35: edits appear in this report only. The chat summary says nothing about them (owner, 2026-11-05).
+    if res.get("freed"):
+        L.append("notes that update again (only their links had changed, as after a folder move in Obsidian): " + ", ".join(res["freed"]))
     whole = res.get("whole") or {}
     if res.get("edited"):
         kept = [x for x in res["edited"] if x in whole]
@@ -3869,7 +3978,12 @@ def keep_previous(unit, bundle):
         o = ((old or {}).get("tools") or {}).get(u)
         if temporary(t.get("status")) and o and o.get("host"):
             bundle["tools"][u] = dict(o)
+    # A folder that another computer updated later holds newer text than this computer's last data (Q46).
+    ours, theirs = parse_dt((old or {}).get("scraped_at")), parse_dt(unit.old.get("scraped_at"))
+    if ours and theirs and theirs > ours:
+        keep_from_notes(unit, bundle)
     n_locked = keep_locked(bundle, old, when) if old else 0
+    keep_from_notes(unit, bundle)
     if old and (kept_sections or n_kept or n_locked):
         carry_last(bundle, old)
     if n_kept:
@@ -3912,7 +4026,7 @@ def keep_locked(bundle, old, when):
     before = {}
 
     def remember(key, x, since):
-        if x.get("body_md") or key not in before:
+        if x.get("body_md") or x.get("note_md") or key not in before:
             before[key] = (x, x.get("kept_locked") or x.get("kept_from") or since or when)
 
     for m in old.get("modules") or []:
@@ -3945,6 +4059,9 @@ def keep_locked(bundle, old, when):
         took = False
         if not own_text(it) and own_text(o):
             it["body_md"], took = o["body_md"], True
+        for f in ("note_md", "attempts_note", "replies_note"):         # kept from the note itself (Q46)
+            if o.get(f) and not own_text(it):
+                it[f], took = o[f], True
         if kind == "Quiz":
             if not it.get("quiz") and o.get("quiz"):
                 it["quiz"] = o["quiz"]
@@ -3986,7 +4103,106 @@ def keep_locked(bundle, old, when):
             a["description_md"] = o["description_md"]
             kept(a, o.get("kept_locked") or old_when.get("assignments") or when, (a.get("html_url"), o.get("html_url")))
             n += 1
+        elif a.get("locked") and not (a.get("description_md") or "").strip() and o.get("note_md"):
+            a["note_md"], a["kept_locked"] = o["note_md"], o.get("kept_locked") or when
+            n += 1
     return n
+
+
+# What easel writes between a heading and the item's text: the Canvas link with the facts, and the lock line.
+# The last four forms are from 5.1.0 and older.
+ITEM_FACTS = re.compile(r"\*(?:[^\n]*\[(?:View on )?Canvas\]\([^)\n]*/courses/[^)\n]*\)|Locked on Canvas: .*)\*|\*\*(?:Quiz|Posted):\*\* [^\n]*|"
+                        r"\[Open the assessment note\]\([^\n]*\)|"
+                        r"\*(?:No description on Canvas\.|New Quiz: Canvas does not let students read [^\n]*|Not available \(HTTP [^\n]*)\*", re.S)
+KEPT_LINE = re.compile(r"\*Locked on Canvas: .*easel kept the text below from ([^\n]+?)\.\*", re.S)
+
+
+def keep_from_notes(unit, bundle):
+    """Q46: a locked item with no text in the last data keeps the text that its own note still shows. The folder can come
+    from another computer, whose data this one never had. The text is easel's finished Markdown, so it goes back as it is:
+    `note_md`, and for a quiz or a discussion also `attempts_note` and `replies_note`."""
+    records, read = [n for n in unit.old.get("notes") or [] if isinstance(n.get("path"), str)], {}
+    subs = {f"> **{it['title'].strip()}**" for m in bundle.get("modules") or [] for it in m.get("items") or [] if it.get("type") == "SubHeader" and it.get("title")}
+
+    def sections(rec):
+        """{heading: the texts under it, in order} of one recorded note, and the date of the note."""
+        if rec["path"] not in read:
+            by, day = {}, None
+            f = unit.target / rec["path"]
+            if f.is_file():
+                fm, body = split_frontmatter(read_text(f))
+                day = fmt_date(fm_value(fm, "updated"))
+                for k, t in note_sections(easel_links(split_my_notes(body)[0], unit, rec["path"])):
+                    if k:
+                        by.setdefault(k.split("\x00")[0], []).append(t.split("\n", 1)[1].strip() if "\n" in t else "")
+            read[rec["path"]] = (by, day or "an earlier run")
+        return read[rec["path"]]
+
+    def take(x, rec, head, nth=0, count=1):
+        by, day = sections(rec) if rec else ({}, None)
+        texts = by.get(head.rstrip()) or []
+        if len(texts) != count:            # one of several items with this heading came or went: which text is whose is unknown
+            return
+        text, since = texts[nth], None
+        while text:
+            first = text.split("\n\n", 1)[0]
+            if not ITEM_FACTS.fullmatch(first.strip()):
+                break
+            m = KEPT_LINE.fullmatch(first.strip())
+            since = m.group(1) if m else since
+            text = text[len(first):].strip()
+        lines = text.split("\n")
+        while lines and (not lines[-1].strip() or lines[-1] in subs):         # the next group's title, which easel writes itself
+            lines.pop()
+        text, got = re.sub(r"\*Replies not visible to you on Canvas \(HTTP \d+\)\.\*$", "", "\n".join(lines)).strip(), {}
+        for f, part in (("attempts_note", r"(?m)^#{2,3} Your attempts\n+"), ("replies_note", r"(?m)^(?=### Replies \(\d+\)$)")):
+            if (x.get("type") == "Quiz") == (f == "attempts_note") and not x.get("page_url"):
+                bits = re.split(part, text, maxsplit=1)
+                if len(bits) == 2:
+                    text, got[f] = bits[0].strip(), bits[1].strip()
+        attempts(x, got)
+        if (x.get("replies") or {}).get("status") == 200:
+            got.pop("replies_note", None)
+        if text:
+            got["note_md"] = text
+        if got:
+            x.update(got, kept_locked=since or day)
+
+    def attempts(x, got):
+        """Today's attempts win when Canvas still shows each question, or when there is a new attempt."""
+        now = x.get("attempts") or {}
+        today, kept = now.get("attempts") or [], got.get("attempts_note") or ""
+        if not re.search(r"(?m)^1\. ", kept) or len(today) > len(re.findall(r"(?m)^\*\*Attempt \d+\*\*", kept)) or \
+                (now.get("status") == 200 and today and all(a.get("questions") for a in today)):
+            got.pop("attempts_note", None)
+
+    def wants(x, text):
+        return is_locked(x) and not x.get("kept_locked") and not text
+
+    def group(items, rec):
+        heads = [f"## {Planner.title_h2(x.get('title'))}".rstrip() for x in items]
+        for i, x in enumerate(items):
+            if x.get("type", "Page") in ("Page", "Quiz", "Discussion") and wants(x, own_text(x)):
+                take(x, rec, heads[i], heads[:i].count(heads[i]), heads.count(heads[i]))
+
+    by_key = {n.get("key"): n for n in records}
+    mods = sorted(bundle.get("modules") or [], key=lambda m: m.get("position") or 0)
+    for rec in records:
+        if rec.get("module_ids"):
+            group([it for m in mods if m["id"] in rec["module_ids"] for it in m.get("items") or [] if it.get("type") != "SubHeader"], rec)
+    group(bundle.get("extra_pages") or [], by_key.get("other_pages"))
+    group(bundle.get("extra_discussions") or [], by_key.get("other_discussions"))
+    for a in bundle.get("assignments") or []:
+        if wants(a, (a.get("description_md") or "").strip()):
+            take(a, by_key.get(f"asg:{a['id']}"), "## Brief")
+    # The questions of a quiz that is also an assessment stand in the assessment note.
+    for m in mods:
+        for it in m.get("items") or []:
+            rec = by_key.get(f"asg:{(it.get('quiz') or {}).get('assignment_id')}")
+            if it.get("type") == "Quiz" and is_locked(it) and rec and not it.get("attempts_note"):
+                got = {"attempts_note": (sections(rec)[0].get("## Your attempts") or [""])[0]}
+                attempts(it, got)
+                it.update(got)
 
 
 def merged_pages(today, last):
@@ -6013,7 +6229,7 @@ def signin_window(exe, profile, extra=(), minutes=SIGNIN_MINUTES):
                 say(WRONG_ACCOUNT)
             if on_canvas(w) and tab.js(SELF_JS) == 200:
                 tab.tidy()
-                write_text(STATE / "signin.json", json.dumps({"canvas": ORIGIN, "signed_in": datetime.now(TZ).isoformat(timespec="seconds"),
+                write_text(STATE / "signin.json", json.dumps({"canvas": ORIGIN, "signed_in": datetime.now().astimezone().isoformat(timespec="seconds"),
                                                               "chrome": chrome_version(Path(exe))}, indent=1))
                 say(f"Signed in to Canvas. easel keeps this sign-in in its own Chrome profile, {short_path(profile)}.")
                 return True

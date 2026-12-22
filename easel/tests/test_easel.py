@@ -8,6 +8,7 @@ import copy
 import html
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1971,6 +1972,95 @@ class LockedLater(unittest.TestCase):
         self.assertEqual(notes_of(self.root)["3 Weeks/Week 01 - Basics.md"], before)
 
 
+class LockedOnAnotherComputer(unittest.TestCase):
+    """Q46: the notes hold a text that Canvas locked since, and this computer's data does not."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q46-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.forget()
+
+    @staticmethod
+    def forget():
+        easel.bundle_path("ABC101").unlink(missing_ok=True)
+
+    def same_text(self, before, after, why):
+        for name in before:
+            if name.endswith(".md") and name not in ("INDEX.md", ".easel/coverage.md"):
+                lost = [x for x in before[name].splitlines() if x not in after[name].splitlines() and not x.startswith("updated:")]
+                self.assertEqual(lost, [], f"{why}: {name}")
+
+    def test_every_kind_keeps_its_text_with_no_data(self):
+        a = with_lockable(make_bundle())
+        a["modules"][1]["items"].insert(3, {"id": 24, "type": "SubHeader", "title": "Practice"})
+        run_live(a, self.root, full=True)
+        before, first = notes_of(self.root), None
+        for n in range(4):
+            if n != 1:                                  # run 1 starts from the data that run 0 saved
+                self.forget()
+            u, _ = run_live(lock_all(a), self.root, full=True)
+            after = notes_of(self.root)
+            self.same_text(before, after, f"run {n}")
+            if first is None:
+                first = after
+            else:
+                self.assertEqual(u.result["written"], [], f"run {n}")
+        self.assertEqual(u.checks["links_bad"], 0)
+        week2, day = first["3 Weeks/Week 02 - More.md"], easel.fmt_date(easel.TODAY)
+        self.assertIn(f"easel kept the text below from {day}.*\n\nTry the [practice sheet](../Files/", week2)
+        for once in ("What is a stack?", "Russian dolls.", "### Replies (1)", "### Your attempts", "> **Practice**", "forum.pdf"):
+            self.assertEqual(week2.count(once), before["3 Weeks/Week 02 - More.md"].count(once), once)
+        rows = {(x["kind"], x["title"]): x for x in json.loads(first["coverage.json"])["rows"]}
+        self.assertEqual(rows[("page", "Welcome")]["outcome"], "copied")
+        easel.refresh_units(["ABC101"], self.root)
+        self.same_text(first, notes_of(self.root), "refresh")
+
+    def test_data_from_after_the_lock(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        before = notes_of(self.root)
+        b = lock_all(a)
+        easel.write_text(easel.bundle_path("ABC101"), json.dumps(b))
+        run_live(b, self.root, full=True)
+        self.same_text(before, notes_of(self.root), "locked data")
+
+    def test_newer_notes_win_over_older_data(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        old = easel.bundle_path("ABC101").read_text(encoding="utf-8")
+        c = copy.deepcopy(a)
+        c["scraped_at"] = LATER_FULL_READ_AT
+        c["modules"][0]["items"][0]["body_md"] = "The newer text."
+        run_live(c, self.root, full=True)                       # the other computer
+        easel.write_text(easel.bundle_path("ABC101"), old)
+        run_live(lock_all(a), self.root, full=True)
+        week1 = notes_of(self.root)["3 Weeks/Week 01 - Basics.md"]
+        self.assertIn("The newer text.", week1)
+        self.assertNotIn("Hello. Slides:", week1)
+
+    def test_an_unlocked_item_follows_canvas_again(self):
+        a = with_lockable(make_bundle())
+        run_live(a, self.root, full=True)
+        self.forget()
+        run_live(lock_all(a), self.root, full=True)
+        c = copy.deepcopy(a)
+        c["modules"][0]["items"][0]["body_md"] = "New text."
+        run_live(c, self.root, full=True)
+        after = notes_of(self.root)
+        self.assertIn("New text.", after["3 Weeks/Week 01 - Basics.md"])
+        self.assertNotIn("Hello. Slides:", after["3 Weeks/Week 01 - Basics.md"])
+        self.assertNotIn("easel kept the text", "".join(after.values()))
+
+    def test_no_text_is_made_up(self):
+        a = lock_all(with_lockable(make_bundle()))
+        for _ in range(3):
+            self.forget()
+            run_live(a, self.root, full=True)
+            after = notes_of(self.root)
+            self.assertNotIn("easel kept the text", "".join(after.values()))
+            self.assertEqual(after["3 Weeks/Week 02 - More.md"].count("Visit the modules page."), 1)
+
+
 def staging_folders():
     return {d.name for d in Path(tempfile.gettempdir()).iterdir() if easel.STAGING_RE.match(d.name)}
 
@@ -3022,6 +3112,196 @@ class Release510(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+
+class LastUpdate(unittest.TestCase):
+    """Q49: a run that also saves marked feedback writes INDEX.md twice. Its own first text is no edit by the student."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q49-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        run_unit(make_bundle(), self.root)
+        self.T = next(p for p in self.root.iterdir() if p.is_dir())
+        self.index = self.T / "INDEX.md"
+
+    def feedback(self, status="ok"):
+        """A repeat run in which the marked feedback arrives."""
+        fb = {"results": [{"key": "7001-601", "status": status, "pdf": base64.b64encode(PDF).decode() if status == "ok" else None,
+                           "annotations": [{"id": "a1", "type": "text", "page": 0, "author": "Dr Tutor", "contents": "Cite this."}]}]}
+        return run_unit(make_bundle(), self.root, feedback=fb)
+
+    def record(self):
+        return next(n for n in json.loads((self.T / ".easel" / "manifest.json").read_text(encoding="utf-8"))["notes"] if n["key"] == "index")
+
+    def last(self):
+        return self.index.read_text(encoding="utf-8").split("## Last update\n\n")[1].split("\n\n")[0].strip()
+
+    def test_the_line_names_the_feedback(self):
+        u = self.feedback()
+        self.assertIn("annotated feedback saved for Assignment 1", self.last())
+        self.assertNotIn("INDEX.md", u.result["edited"])
+        self.assertNotIn("edited", self.record())
+        run_unit(make_bundle(), self.root)
+        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+
+    def test_a_real_edit_stays(self):
+        text = self.index.read_text(encoding="utf-8")
+        self.index.write_text(text.replace("## Assessments\n", "## Assessments\n\nStart early!\n", 1), encoding="utf-8")
+        for u in (self.feedback(), run_unit(make_bundle(), self.root)):
+            self.assertIn("Start early!", self.index.read_text(encoding="utf-8"))
+            self.assertEqual(u.result["edited"].count("INDEX.md"), 1)
+        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+
+    def stale(self, line):
+        """INDEX.md as 5.1.0 left it: an older line under Last update, and a record of the newer one."""
+        text = self.index.read_text(encoding="utf-8")
+        self.index.write_text(text.replace(self.last(), line, 1), encoding="utf-8")
+        f = self.T / ".easel" / "manifest.json"
+        m = json.loads(f.read_text(encoding="utf-8"))
+        m["easel"] = "5.1.0"
+        next(n for n in m["notes"] if n["key"] == "index")["edited"] = True
+        f.write_text(json.dumps(m), encoding="utf-8")
+
+    def test_a_stale_line_from_510_is_repaired(self):
+        self.stale("- 2026-12-20: updated: Week 01 - Basics")
+        u = run_unit(make_bundle(), self.root)
+        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+        self.assertNotIn("INDEX.md", u.result["edited"])
+        copy_ = next((self.T / ".easel" / "backups").rglob("INDEX.md"))
+        self.assertIn("2026-12-20: updated: Week 01 - Basics", copy_.read_text(encoding="utf-8"))
+
+    def test_a_line_of_the_student_stays(self):
+        self.stale("- 2026-12-20: updated: Week 01 - Basics\n- ask Sam about question 2")
+        run_unit(make_bundle(), self.root)
+        self.assertIn("ask Sam about question 2", self.last())
+
+
+class DaylightSaving(unittest.TestCase):
+    """Q47: a date shows the hour of its own day, on a computer in a place with daylight saving."""
+
+    def shown(self, zone, *times):
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import easel; print([easel.fmt_day(x) for x in sys.argv[2:]])"
+        env = dict(os.environ, TZ=zone, EASEL_HOME=TMP_HOME)
+        r = subprocess.run([sys.executable, "-c", code, str(Path(easel.__file__).parent), *times], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_january_and_july(self):
+        # Windows reads only the short form of TZ, which holds for London.
+        london = "GMT0BST" if os.name == "nt" else "Europe/London"
+        self.assertEqual(self.shown(london, "2027-01-15T23:59:00Z", "2027-07-15T22:59:00Z"),
+                         "['Fri 15 Jan 2027, 23:59', 'Thu 15 Jul 2027, 23:59']")
+        if os.name != "nt":
+            self.assertEqual(self.shown("Australia/Sydney", "2027-01-15T12:59:00Z", "2027-07-15T13:59:00Z"),
+                             "['Fri 15 Jan 2027, 23:59', 'Thu 15 Jul 2027, 23:59']")
+            self.assertEqual(self.shown("Australia/Brisbane", "2027-01-15T13:59:00Z", "2027-07-15T13:59:00Z"),
+                             "['Fri 15 Jan 2027, 23:59', 'Thu 15 Jul 2027, 23:59']")
+
+
+class StoppedNotes(unittest.TestCase):
+    """Q48: a folder from 5.0.0 or older has no section records. Obsidian cut its links when the folder moved."""
+
+    INDEX = """# ABC101_26se2 Test Unit
+
+> [!info] Canvas has content up to **Week 2**.
+
+**Average on marked work (easel's estimate):** 80%% · 6 · [Grades](Grades.md)
+
+## Assessments
+
+| Assessment | Due | Status | Mark |
+| --- | --- | --- | --- |
+| [ABC101 Assignment 1: Report](%s) | 19 Aug 2026 | Marked | 24 / 30 |
+
+## Weeks
+
+- [Week 01 - Basics](Week%%2001%%20-%%20Basics.md) · 3 items
+
+## Last update
+
+- 2026-10-07: 1 new announcement; average on marked work 80%% (6)
+"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-q48-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        run_unit(make_bundle(), self.root)
+        self.T = next(p for p in self.root.iterdir() if p.is_dir())
+        self.week, self.index = self.T / "3 Weeks" / "Week 01 - Basics.md", self.T / "INDEX.md"
+        self.manifest = self.T / ".easel" / "manifest.json"
+        m = json.loads(self.manifest.read_text(encoding="utf-8"))
+        m["easel"] = "5.0.0"
+        for n in m["notes"]:
+            n.pop("parts", None)
+            n["edited"] = True
+            f = self.T / n["path"]
+            if n["key"] == "index":
+                a1 = next(x["path"] for x in m["notes"] if x["path"].startswith("2 Assessments/Assignment 1"))
+                f.write_text("---\neasel: unit\n---\n\n" + self.INDEX % easel.link_path(self.T, self.T / a1) + "\n## My notes\n\nmine\n", encoding="utf-8")
+                n["sha"] = "0" * 16                     # the record of an older index, as 5.0.0 left it
+            else:
+                f.write_text(self.cut(f.read_text(encoding="utf-8")), encoding="utf-8")
+        self.manifest.write_text(json.dumps(m), encoding="utf-8")
+
+    @staticmethod
+    def cut(text):
+        """Obsidian's rewrite: each local link becomes the bare file name, with its brackets as they are."""
+        def bare(x):
+            t = x.group(2)
+            return x.group(0) if ":" in t else "](" + t.rsplit("/", 1)[-1].replace("%28", "(").replace("%29", ")") + ")"
+        return re.sub(r"(\]\()([^)\s]+)\)", bare, text)
+
+    def later(self):
+        b = make_bundle()
+        b["modules"][0]["items"][0]["body_md"] += " A new line from Canvas."
+        return run_unit(b, self.root)
+
+    def test_cut_links_do_not_stop_a_note(self):
+        self.assertIn("](Week%201%20slides%20(final).pdf)", self.week.read_text(encoding="utf-8"))
+        u = self.later()
+        text = self.week.read_text(encoding="utf-8")
+        self.assertIn("A new line from Canvas.", text)
+        self.assertIn("](../Files/", text)
+        self.assertIn(self.week.name, u.result["freed"])
+        self.assertEqual(u.result["edited"], [])
+        self.assertEqual(u.checks["links_bad"], 0)
+
+    def test_an_edit_beside_cut_links_stays(self):
+        text = self.week.read_text(encoding="utf-8").replace("Hello.", "Hello, this is my own line.")
+        self.week.write_text(text, encoding="utf-8")
+        for _ in range(2):
+            u = self.later()
+            self.assertEqual(self.week.read_text(encoding="utf-8"), text)
+            self.assertIn(self.week.name, u.result["edited"])
+
+    def test_a_link_the_student_changed_stays(self):
+        text = self.week.read_text(encoding="utf-8").replace("](Week%201%20slides%20(final).pdf)", "](my%20summary.pdf)")
+        self.week.write_text(text, encoding="utf-8")
+        self.later()
+        self.assertEqual(self.week.read_text(encoding="utf-8"), text)
+
+    def test_a_stopped_index_updates(self):
+        u = self.later()
+        text = self.index.read_text(encoding="utf-8")
+        self.assertIn("# ABC101 Test Unit", text)
+        self.assertNotIn("1 new announcement", text)
+        self.assertIn("## My notes", text)
+        self.assertIn("\nmine\n", text)
+        self.assertNotIn("INDEX.md", u.result["edited"])
+        copy_ = next((self.T / ".easel" / "backups").rglob("INDEX.md"))
+        self.assertIn("1 new announcement", copy_.read_text(encoding="utf-8"))
+
+    def test_a_student_line_keeps_the_index(self):
+        for old, new in (("## Weeks\n", "## Weeks\n\nAsk Sam about week 3.\n"), ("## Last update", "- [My summary](My%20summary.md)\n\n## Last update"),
+                         ("# ABC101_26se2 Test Unit", "# Databases with Sam")):
+            with self.subTest(new=new):
+                first = self.index.read_text(encoding="utf-8")
+                record = self.manifest.read_text(encoding="utf-8")
+                text = first.replace(old, new, 1)
+                self.index.write_text(text, encoding="utf-8")
+                self.later()
+                self.assertEqual(self.index.read_text(encoding="utf-8"), text)
+                self.index.write_text(first, encoding="utf-8")
+                self.manifest.write_text(record, encoding="utf-8")
 
 if __name__ == "__main__":
     unittest.main()
