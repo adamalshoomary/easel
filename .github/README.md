@@ -1,18 +1,16 @@
 <div align="center">
 
-# easel
+<a href="https://adamalshoomary.github.io/easel/#gh-light-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/still.png"><img src="/.github/readme/logo.webp" alt="easel. An oak easel stands in front of the name, and its canvas shows exactly the letters it hides, in paint. It rolls to other letters and paints those." width="838"></picture></a><a href="https://adamalshoomary.github.io/easel/#gh-dark-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/still-dark.png"><img src="/.github/readme/logo-dark.webp" alt="easel. An oak easel stands in front of the name, and its canvas shows exactly the letters it hides, in paint. It rolls to other letters and paints those." width="838"></picture></a>
 
-**Your Canvas units, as clean Markdown notes.**
-
-Weeks, assessments, rubrics, marks, feedback and grades, in one folder per unit.
-
-[![Release](https://img.shields.io/github/v/release/adamalshoomary/easel?label=release&color=2b6cb0)](https://github.com/adamalshoomary/easel/releases/latest)
-[![Tests](https://img.shields.io/github/actions/workflow/status/adamalshoomary/easel/test.yml?label=tests)](https://github.com/adamalshoomary/easel/actions/workflows/test.yml)
-[![Licence](https://img.shields.io/badge/licence-MIT-718096)](/easel/LICENSE)
+**Your Canvas units, kept as notes.**
 
 <a href="https://adamalshoomary.github.io/easel/"><img src="/easel/site/install-button.svg" alt="Install easel" height="44"></a>
 
+<a href="https://adamalshoomary.github.io/easel/#gh-light-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/copy-still.png"><img src="/.github/readme/copy.webp" alt="easel's page in Chrome. A click on Copy 4 units paints one square after another for each unit. Then the page says that the notes are ready." width="620"></picture></a><a href="https://adamalshoomary.github.io/easel/#gh-dark-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/copy-still-dark.png"><img src="/.github/readme/copy-dark.webp" alt="easel's page in Chrome. A click on Copy 4 units paints one square after another for each unit. Then the page says that the notes are ready." width="620"></picture></a>
+
 </div>
+
+Each unit gets one folder:
 
 ```
 IFB220 Introduction to AI/
@@ -23,9 +21,11 @@ IFB220 Introduction to AI/
 └── Files/              attachments, submissions, feedback PDFs, transcripts, slide text
 ```
 
-You need Google Chrome and Python 3.8 or newer, on macOS, Windows or Linux.
+easel runs on your computer and only reads Canvas. Canvas data goes from Chrome to your notes folder.
 
-## Install
+### Install
+
+You need Google Chrome and Python 3.8 or newer, on macOS, Windows or Linux.
 
 On macOS or Linux, in Terminal:
 
@@ -41,28 +41,7 @@ irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1
 
 The installer asks once whether to add easel to your command path. Say yes, then open a new terminal. If Python is missing, the Windows installer offers to install it for you. On macOS and Linux, the installer says how to get it and changes nothing.
 
-<details>
-<summary>Other ways to install</summary>
-
-**In Claude Code.** Paste this into a Claude Code chat:
-
-```
-Install easel from https://github.com/adamalshoomary/easel.
-```
-
-Claude installs easel and asks you the same question about the command path.
-
-**With Node.js**, on any system:
-
-```bash
-npx skills add adamalshoomary/easel -g
-```
-
-Then type `/easel` and your unit codes in a new Claude Code chat. That first run sets up the `easel` command.
-
-</details>
-
-## Use
+### Use
 
 In a terminal, type `easel` and your unit codes:
 
@@ -72,21 +51,62 @@ easel IFB201 IFB220
 
 The first time, easel asks for your Canvas address, such as `https://canvas.qut.edu.au`, and the folder for your notes. Then it opens a Chrome window on Canvas. Sign in there once. easel keeps that sign-in, and later runs open no window and need no click.
 
-In Claude Code, type `/easel IFB201 IFB220` instead. Claude runs the same command and shows you the summary.
+Write your own notes under **My notes**. easel keeps them, and it never changes a file it did not create. A note you edit stays as you left it. Each later run updates the notes and lists what changed.
 
-In Codex, type `$easel IFB201 IFB220`. Codex asks once to run easel outside its sandbox. Choose Yes. If Codex says that it cannot run easel outside its sandbox, quit Codex and start it again with `codex -s workspace-write -a on-request`.
+### More
 
-In Antigravity CLI, start `agy` in your home folder. Then type `/easel IFB201 IFB220`. Allow each easel command that agy asks to run.
+<details>
+<summary>What the notes hold</summary>
 
-Each assessment note holds the brief, the rubric with the level you reached on each criterion, your submitted files, the mark, the marker's comments and the marked-up PDF.
+- Each assessment note holds the brief, the rubric with the level you reached on each criterion, your submitted files, the mark, the marker's comments and the marked-up PDF.
+- Grades.md shows your average on marked work and the mark you need for each grade, using the drop rules and extra credit your unit set in Canvas. If Canvas shows no grade scale, easel asks for yours.
+- If Canvas hides your unit total, easel still works out your average on marked work. Your university calculates your real result from the rules in your unit outline.
+- Lecture slides and Word handouts get a text file beside them, so you can search them.
+- A video that Canvas hosts gets a transcript file when Canvas has subtitles for it. Recordings on other services, such as Echo360 and YouTube, and New Quizzes stay as links, with the service named.
+- For a classic quiz, easel copies your attempts: each question, the options and whether you got it right. Canvas does not say which option you picked.
+- Each unit folder keeps a list of everything Canvas showed easel and what it did with each item, in `.easel/coverage.md`.
 
-Lecture slides and Word handouts get a text file beside them, so you can search them. Each unit folder also keeps a list of everything Canvas showed easel and what it did with each item, in `.easel/coverage.md`.
+</details>
 
-Grades.md shows your average on marked work and the mark you need for each grade, using the drop rules and extra credit your unit set in Canvas. If Canvas shows no grade scale, easel asks for yours. Each later run updates the notes and lists what changed. Write your own notes under **My notes**. easel keeps them, and it never changes a file it did not create. A note you edit stays as you left it.
+<details>
+<summary>More commands and updates</summary>
 
-Add `--full` to read everything on Canvas again. Add `--media` to download video and audio too. To see every command, type `easel` alone.
+- Add `--full` to read everything on Canvas again. Add `--media` to download video and audio too. To see every command, type `easel` alone.
+- If Canvas does not answer a read, the summary says INCOMPLETE and names the part. The notes keep the last good copy. Run easel again later.
+- Each unit folder belongs to one Canvas site. easel refuses to update it from another site.
+- easel updates itself from each new release. If an update is interrupted, the next run repairs it. To update now, run `easel update`.
+- If you installed easel before 4.1.0, install it again. Those copies cannot update themselves.
+- On a v3 folder, the first run backs up the v3 notes to `.easel/backups`.
 
-## Use a bookmark
+</details>
+
+<details>
+<summary>Use it from Claude Code, Codex or Antigravity CLI</summary>
+
+To install easel from Claude Code, paste this into a chat:
+
+```
+Install easel from https://github.com/adamalshoomary/easel.
+```
+
+Claude installs easel and asks you the same question about the command path.
+
+With Node.js, on any system:
+
+```bash
+npx skills add adamalshoomary/easel -g
+```
+
+Then type `/easel` and your unit codes in a new Claude Code chat. That first run sets up the `easel` command.
+
+- In Claude Code, type `/easel IFB201 IFB220`. Claude runs the same command and shows you the summary.
+- In Codex, type `$easel IFB201 IFB220`. Codex asks once to run easel outside its sandbox. Choose Yes. If Codex says that it cannot run easel outside its sandbox, quit Codex and start it again with `codex -s workspace-write -a on-request`.
+- In Antigravity CLI, start `agy` in your home folder. Then type `/easel IFB201 IFB220`. Allow each easel command that agy asks to run.
+
+</details>
+
+<details>
+<summary>Use a bookmark, and keep no sign-in</summary>
 
 With the bookmark, easel reads Canvas through your own Chrome and keeps no Canvas sign-in. Each run takes one click, or two when marked feedback is due. The bookmark works in Google Chrome.
 
@@ -98,29 +118,26 @@ With the bookmark, easel reads Canvas through your own Chrome and keeps no Canva
 
 To let easel keep its own sign-in again, run `easel signin`.
 
-## Privacy and limits
+</details>
 
-- easel runs on your computer. Canvas data goes from Chrome to your notes folder.
+<details>
+<summary>What easel reads, keeps and changes</summary>
+
+- When easel opens a feedback file, Canvas marks it as seen.
 - easel keeps its Canvas sign-in in its own Chrome profile, in `.easel/chrome` in your home folder. Chrome encrypts it with a key in your system keychain. easel does not open your everyday Chrome profile for this.
 - On Linux without a desktop keyring, easel keeps no sign-in. Use the bookmark there.
 - In a bookmark run, easel reads one setting of your everyday Chrome, the download folder, to find the marked feedback file that Chrome saves.
+- In a bookmark run, or through Claude in Chrome, marked-up PDFs need third-party cookies for Canvas. Chrome allows them by default.
 - After your yes, the installer adds one line to your shell settings file, or easel's folder to your Windows user setting. This is the only change easel makes outside its own files.
 - In Claude Code, Codex or Antigravity CLI, the agent sees the folder paths and the summary of each run. The summary can show assessment names, new marks and your average on marked work.
 - If Claude reads Canvas through the Claude in Chrome extension, Claude also sees the address of the Canvas document viewer, which carries a session token.
-- easel only reads Canvas. When easel opens a feedback file, Canvas marks it as seen.
-- In a bookmark run, or through Claude in Chrome, marked-up PDFs need third-party cookies for Canvas. Chrome allows them by default.
-- A video that Canvas hosts gets a transcript file when Canvas has subtitles for it. Recordings on other services, such as Echo360 and YouTube, and New Quizzes stay as links, with the service named.
 - To name a Canvas tool link, easel opens the link's Canvas page. It never opens the tool itself.
-- For a classic quiz, easel copies your attempts: each question, the options and whether you got it right. Canvas does not say which option you picked.
-- If Canvas hides your unit total, easel still works out your average on marked work. Your university calculates your real result from the rules in your unit outline.
-- If Canvas does not answer a read, the summary says INCOMPLETE and names the part. The notes keep the last good copy. Run easel again later.
-- Each unit folder belongs to one Canvas site. easel refuses to update it from another site.
-- easel updates itself from each new release. If an update is interrupted, the next run repairs it. To update now, run `easel update`.
-- If you installed easel before 4.1.0, install it again. Those copies cannot update themselves.
-- On a v3 folder, the first run backs up the v3 notes to `.easel/backups`.
 - easel has run live on macOS with QUT Canvas, from a terminal, Claude Code, Codex and Antigravity CLI. On Windows and Linux, automatic tests run the whole command against a made-up Canvas course.
 
-## For agents
+</details>
+
+<details>
+<summary>For agents</summary>
 
 If a user asks you to install easel from this page, follow these steps.
 
@@ -132,6 +149,6 @@ If a user asks you to install easel from this page, follow these steps.
 
 Do not run easel in the chat where you installed easel. In that chat, Claude Code's safety check can stop easel's browser step.
 
-## Licence
+</details>
 
-MIT. See [LICENSE](/easel/LICENSE).
+MIT licence. See [LICENSE](/easel/LICENSE).
