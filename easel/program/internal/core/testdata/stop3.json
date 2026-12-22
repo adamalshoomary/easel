@@ -1,0 +1,449 @@
+{
+ "easel": "4.0.0",
+ "format": 4,
+ "unit": "ABC101",
+ "origin": "https://canvas.example.edu",
+ "scraped_at": "2026-10-07T00:00:00Z",
+ "course": {
+  "id": 9,
+  "name": "ABC101_26se2 Test Unit",
+  "course_code": "ABC101_26se2",
+  "term": "2026 SEM-2",
+  "teachers": [
+   "Dr Tutor"
+  ],
+  "hide_final_grades": true,
+  "apply_group_weights": true,
+  "grading_scheme": {
+   "title": "7-Point Scale",
+   "data": [
+    [
+     "7",
+     0.85
+    ],
+    [
+     "6",
+     0.75
+    ],
+    [
+     "5",
+     0.65
+    ],
+    [
+     "4",
+     0.5
+    ],
+    [
+     "3",
+     0.4
+    ],
+    [
+     "2",
+     0.25
+    ],
+    [
+     "1",
+     0
+    ]
+   ]
+  },
+  "tabs": [
+   {
+    "label": "Echo360",
+    "type": "external",
+    "html_url": "https://canvas.example.edu/courses/9/external_tools/1"
+   }
+  ]
+ },
+ "staff": [
+  {
+   "id": 50,
+   "name": "Dr Tutor",
+   "sortable_name": "Tutor, Dr",
+   "roles": [
+    "Coordinator"
+   ]
+  }
+ ],
+ "groups": [
+  {
+   "id": 3,
+   "name": "Group 7",
+   "members": [
+    "Ann",
+    "Ben"
+   ]
+  }
+ ],
+ "inbox": [
+  {
+   "id": 11,
+   "subject": "Extension",
+   "last_at": "2026-09-02T00:00:00Z",
+   "messages": [
+    {
+     "author": "Dr Tutor",
+     "author_id": 50,
+     "staff": true,
+     "created_at": "2026-09-02T00:00:00Z",
+     "body": "Approved.",
+     "attachments": []
+    }
+   ]
+  }
+ ],
+ "modules": [
+  {
+   "id": 1,
+   "name": "Week 1: Basics",
+   "position": 1,
+   "items": [
+    {
+     "id": 11,
+     "type": "Page",
+     "title": "Welcome",
+     "page_url": "welcome",
+     "html_url": "https://canvas.example.edu/courses/9/pages/welcome",
+     "body_md": "Hello. Slides: [slides](FILE:502). Figure: [image: a diagram] Version 3.",
+     "updated_at": "2026-07-01T00:00:00Z"
+    },
+    {
+     "id": 12,
+     "type": "Assignment",
+     "title": "Assignment 1: Report [Individual] (20%)",
+     "content_id": 101,
+     "assignment_id": 101,
+     "html_url": "https://canvas.example.edu/courses/9/assignments/101"
+    },
+    {
+     "id": 13,
+     "type": "File",
+     "title": "diagram.png",
+     "content_id": 503,
+     "file_id": "503"
+    },
+    {
+     "id": 15,
+     "type": "File",
+     "title": "Handout.docx",
+     "content_id": 505,
+     "file_id": "505"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "name": "Week 2: More",
+   "position": 2,
+   "items": [
+    {
+     "id": 21,
+     "type": "Page",
+     "title": "My notes",
+     "page_url": "my-notes",
+     "html_url": "https://canvas.example.edu/courses/9/pages/my-notes",
+     "body_md": "A Canvas page called My notes. Version 3.",
+     "updated_at": "2026-07-02T00:00:00Z"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Assessment information",
+   "position": 3,
+   "items": [
+    {
+     "id": 31,
+     "type": "Page",
+     "title": "Overview",
+     "page_url": "overview",
+     "html_url": "https://canvas.example.edu/courses/9/pages/overview",
+     "body_md": "Weights are on the Grades tab. Version 3.",
+     "updated_at": "2026-07-03T00:00:00Z"
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "name": "Week 3: New",
+   "position": 7,
+   "items": [
+    {
+     "id": 71,
+     "type": "Page",
+     "title": "New",
+     "page_url": "new",
+     "html_url": "https://canvas.example.edu/courses/9/pages/new",
+     "body_md": "A new week. Version 3. [Deck](FILE:504)",
+     "updated_at": "2026-07-03T00:00:00Z"
+    }
+   ]
+  }
+ ],
+ "assignments": [
+  {
+   "id": 101,
+   "name": "ABC101 Assignment 1: Report [Individual] (20%)",
+   "due_at": "2026-08-20T13:59:00Z",
+   "points_possible": 20,
+   "grading_type": "points",
+   "omit_from_final_grade": false,
+   "published": true,
+   "submission_types": [
+    "online_upload"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/101",
+   "assignment_group_id": 1,
+   "rubric": [
+    {
+     "id": "_c1",
+     "description": "Analysis",
+     "long_description": "Depth of analysis.",
+     "points": 10,
+     "use_range": false,
+     "ratings": [
+      {
+       "id": "r1a",
+       "description": "High Distinction",
+       "long_description": "Deep.",
+       "points": 10
+      },
+      {
+       "id": "r1b",
+       "description": "Credit",
+       "long_description": "Sound.",
+       "points": 6
+      },
+      {
+       "id": "r1c",
+       "description": "Fail",
+       "long_description": "Missing.",
+       "points": 0
+      }
+     ]
+    },
+    {
+     "id": "_c2",
+     "description": "Writing [clarity]",
+     "long_description": "Clear writing.",
+     "points": 10,
+     "use_range": true,
+     "ratings": [
+      {
+       "id": "r2a",
+       "description": "Excellent",
+       "long_description": "",
+       "points": 10
+      },
+      {
+       "id": "r2b",
+       "description": "Good",
+       "long_description": "",
+       "points": 7
+      },
+      {
+       "id": "r2c",
+       "description": "Poor",
+       "long_description": "",
+       "points": 3
+      }
+     ]
+    }
+   ],
+   "rubric_settings": {
+    "title": "Report rubric",
+    "points_possible": 20
+   },
+   "description_md": "Write a report. See [the template](FILE:501).\n\nVersion 3.",
+   "submission": {
+    "id": 7001,
+    "workflow_state": "graded",
+    "attempt": 1,
+    "submitted_at": "2026-08-19T10:00:00Z",
+    "graded_at": "2026-09-03T03:00:00Z",
+    "posted_at": "2026-09-03T03:00:00Z",
+    "score": 15,
+    "grade": "15",
+    "late": false,
+    "missing": false,
+    "excused": false,
+    "files": [
+     "601"
+    ],
+    "comments": [
+     {
+      "id": 1,
+      "author": "Dr Tutor",
+      "author_id": 50,
+      "staff": true,
+      "created_at": "2026-09-01T03:00:00Z",
+      "comment": "Good work.\nExpand section 2.",
+      "attachments": [
+       "602"
+      ]
+     }
+    ],
+    "rubric_assessment": {
+     "_c1": {
+      "rating_id": "r1a",
+      "points": 10,
+      "comments": "Strong analysis."
+     },
+     "_c2": {
+      "points": 5,
+      "comments": ""
+     }
+    }
+   }
+  },
+  {
+   "id": 102,
+   "name": "ABC101 Assignment 2: Build",
+   "due_at": "2026-10-30T13:59:00Z",
+   "points_possible": 40,
+   "grading_type": "points",
+   "published": true,
+   "submission_types": [
+    "online_upload"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/102",
+   "assignment_group_id": 2,
+   "rubric": [],
+   "description_md": "Build it.\n\nVersion 3.",
+   "submission": null
+  },
+  {
+   "id": 103,
+   "name": "Weekly quiz 1",
+   "due_at": "2026-08-01T13:59:00Z",
+   "points_possible": 5,
+   "grading_type": "points",
+   "published": true,
+   "submission_types": [
+    "online_quiz"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/103",
+   "assignment_group_id": 1,
+   "rubric": [],
+   "description_md": "\n\nVersion 3.",
+   "submission": {
+    "id": 7003,
+    "workflow_state": "graded",
+    "submitted_at": "2026-07-30T00:00:00Z",
+    "score": 5,
+    "files": [],
+    "comments": []
+   }
+  }
+ ],
+ "announcements": [
+  {
+   "id": 900,
+   "title": "Welcome",
+   "posted_at": "2026-07-01T00:00:00Z",
+   "author": "Dr Tutor",
+   "html_url": "https://canvas.example.edu/courses/9/discussion_topics/900",
+   "message_md": "Hi all. Version 3.",
+   "attachments": []
+  }
+ ],
+ "syllabus_md": "",
+ "assignment_groups": [
+  {
+   "id": 1,
+   "name": "Assignments",
+   "position": 1,
+   "group_weight": 50,
+   "rules": {}
+  },
+  {
+   "id": 2,
+   "name": "Project",
+   "position": 2,
+   "group_weight": 20,
+   "rules": {}
+  },
+  {
+   "id": 4,
+   "name": "Final exam",
+   "position": 3,
+   "group_weight": 30,
+   "rules": {}
+  }
+ ],
+ "group_weights": true,
+ "extra_pages": [],
+ "extra_discussions": [],
+ "extra_files": [],
+ "files": {
+  "501": {
+   "id": "501",
+   "display_name": "Report template.docx",
+   "size": 8,
+   "content_type": "application/vnd.openxmlformats",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "502": {
+   "id": "502",
+   "display_name": "Week 1 slides (final).pdf",
+   "size": 15,
+   "content_type": "application/pdf",
+   "updated_at": "2026-07-03T00:00:00Z"
+  },
+  "503": {
+   "id": "503",
+   "display_name": "diagram.png",
+   "size": 5,
+   "content_type": "image/png",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "601": {
+   "id": "601",
+   "display_name": "my report.pdf",
+   "size": 69,
+   "content_type": "application/pdf",
+   "updated_at": "2026-08-19T10:00:00Z",
+   "role": "submission",
+   "assignment_id": 101
+  },
+  "602": {
+   "id": "602",
+   "display_name": "feedback.docx",
+   "size": 8,
+   "content_type": "application/vnd.openxmlformats",
+   "updated_at": "2026-09-01T03:00:00Z",
+   "role": "feedback",
+   "assignment_id": 101
+  },
+  "504": {
+   "id": "504",
+   "display_name": "Deck.pptx",
+   "content_type": "application/octet-stream",
+   "updated_at": "2026-07-01T00:00:00Z",
+   "size": 4258
+  },
+  "505": {
+   "id": "505",
+   "display_name": "Handout.docx",
+   "content_type": "application/octet-stream",
+   "updated_at": "2026-07-01T00:00:00Z",
+   "size": 806
+  }
+ },
+ "feedback_candidates": [
+  {
+   "key": "7001-601",
+   "assignment_id": 101,
+   "file_id": "601",
+   "graded_at": "2026-09-03T03:00:00Z",
+   "posted_at": "2026-09-03T03:00:00Z"
+  }
+ ],
+ "api_status": {},
+ "fetch_ms": 1000,
+ "coverage": {
+  "words": 100,
+  "missing": 0,
+  "pages": []
+ }
+}

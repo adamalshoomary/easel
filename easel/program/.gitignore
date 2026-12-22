@@ -1,0 +1,4 @@
+/easel
+/easel.exe
+*.wasm
+__pycache__/

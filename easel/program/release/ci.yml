@@ -1,0 +1,75 @@
+name: program
+
+# Builds, tests and installs the easel program on the three systems.
+# This is a draft: it takes effect when it sits in .github/workflows/.
+on:
+  push:
+  pull_request:
+
+jobs:
+  program:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: easel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: easel/go.mod
+          cache-dependency-path: easel/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # easel keeps a sign-in on Linux only with a desktop keyring, as a student's desktop has. The runner has none.
+      # It also limits the user namespaces that Chrome's sandbox needs; a desktop does not.
+      - name: Install a desktop keyring on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus-daemon dbus-bin gnome-keyring libsecret-1-0
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Check the code
+        run: go vet ./... && GOOS=js GOARCH=wasm go vet ./program/wasm
+      # The whole-command tests run the program with the runner's Chrome against a fictional Canvas course.
+      - name: Test
+        env:
+          EASEL_NEED_CHROME: "1"
+        run: |
+          go build -o "$RUNNER_TEMP/easel$(go env GOEXE)" ./program
+          cat > "$RUNNER_TEMP/tests.sh" <<END
+          set -e
+          go test ./...
+          python program/compare/whole_command.py "$RUNNER_TEMP/easel$(go env GOEXE)"
+          END
+          if [ "$RUNNER_OS" = Linux ]; then
+            dbus-run-session -- bash -c "echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && bash '$RUNNER_TEMP/tests.sh'"
+          else
+            bash "$RUNNER_TEMP/tests.sh"
+          fi
+      - name: Compare with the Python helper
+        run: python program/compare/compare.py --easel skills/easel/scripts/easel.py --work "$RUNNER_TEMP/compare" tests
+      # The installers download the release files, as they do for a student. EASEL_PATH answers the command-path question.
+      - name: Install
+        env:
+          EASEL_PATH: "yes"
+          EASEL_FROM: http://127.0.0.1:8765/latest/download
+          SHELL: /bin/bash
+        run: |
+          go run ./program/release -only "$(go env GOOS)/$(go env GOARCH)" -serve 8765 "$RUNNER_TEMP/release" &
+          for i in $(seq 1 120); do curl -fs "$EASEL_FROM/VERSION" >/dev/null && break; sleep 1; done
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command "irm $EASEL_FROM/install.ps1 | iex"
+            pwsh -NoProfile -Command "irm $EASEL_FROM/install.ps1 | iex"
+          else
+            curl -fsSL "$EASEL_FROM/install.sh" | sh
+            if [ "$RUNNER_OS" = macOS ]; then flags=-lic; else flags=-ic; fi
+            bash $flags 'easel version' </dev/null
+          fi
+          test "$("$HOME/.easel/bin/easel" version)" = "$(cut -d' ' -f1 skills/easel/VERSION)"
+          test -f "$HOME/.claude/skills/easel/SKILL.md" && test -f "$HOME/.agents/skills/easel/SKILL.md"

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add the easel bookmark</title>
+<style>
+:root { color-scheme: light dark; --bg: #f7f5f0; --fg: #1d232b; --soft: #5b6470; --line: #d9d4ca; --accent: #c2410c; --on-accent: #ffffff; --card: #fffdf8; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14181d; --fg: #eef0f2; --soft: #a3acb7; --line: #2c333c; --accent: #fb923c; --on-accent: #1a0f05; --card: #1b2027; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 640px; margin: 0 auto; padding: 48px 20px 64px; }
+h1 { font-size: 34px; line-height: 1.15; margin: 0 0 8px; letter-spacing: -0.02em; }
+.site { color: var(--soft); margin: 0 0 32px; }
+ol { padding-left: 24px; margin: 0 0 28px; }
+li { margin: 0 0 18px; padding-left: 4px; }
+kbd { font: 600 14px ui-monospace, Menlo, Consolas, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; padding: 1px 7px; background: var(--card); }
+code { font: 15px ui-monospace, Menlo, Consolas, monospace; }
+.drag { display: inline-block; margin-top: 10px; padding: 12px 26px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 19px; text-decoration: none; cursor: grab; }
+.drag:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--fg); outline-offset: 3px; }
+#said { min-height: 1.5em; color: var(--accent); font-weight: 600; margin: 8px 0 0; }
+.note { color: var(--soft); margin: 0 0 12px; }
+details { border-top: 1px solid var(--line); margin-top: 32px; padding-top: 16px; }
+summary { cursor: pointer; font-weight: 600; }
+textarea { width: 100%; height: 96px; margin: 12px 0 8px; font: 12px ui-monospace, Menlo, Consolas, monospace; background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+button { font: inherit; font-weight: 600; padding: 8px 18px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+<h1>Add the easel bookmark</h1>
+<p class="site">For __SITE__ in Google Chrome.</p>
+<ol>
+<li>Show the bookmarks bar: press <kbd>__BAR__</kbd>.</li>
+<li>Drag this button to the bookmarks bar:<br><a class="drag" id="bookmark" href="__ADDRESS__">easel</a><p id="said" role="status"></p></li>
+<li>To update your notes, run <code>__RUN__</code> with your unit codes in a terminal. Then click the bookmark on any page of __SITE__.</li>
+</ol>
+<p class="note">When marked feedback is due, Chrome opens Canvas's document viewer. Click the bookmark once more on that page.</p>
+<p class="note">easel keeps no Canvas sign-in for bookmark runs. It reads Canvas through your own Chrome.</p>
+<details>
+<summary>Add it by hand</summary>
+<ol>
+<li>Copy the address below.</li>
+<li>Open the bookmark manager: press <kbd>__MANAGER__</kbd>.</li>
+<li>Click the menu with three dots, then click Add new bookmark.</li>
+<li>Type <code>easel</code> as the name. Paste the address as the URL. Click Save.</li>
+</ol>
+<textarea id="address" readonly aria-label="The bookmark address">__ADDRESS__</textarea>
+<button id="copy" type="button">Copy the address</button>
+</details>
+</main>
+<script>
+const said = document.getElementById("said");
+document.getElementById("bookmark").addEventListener("click", (e) => {
+  e.preventDefault();
+  said.textContent = "Drag the button to the bookmarks bar. A click on this page does nothing.";
+});
+document.getElementById("copy").addEventListener("click", async () => {
+  const box = document.getElementById("address");
+  try { await navigator.clipboard.writeText(box.value); } catch (e) { box.select(); document.execCommand("copy"); }
+  document.getElementById("copy").textContent = "Copied";
+});
+</script>
+</body>
+</html>

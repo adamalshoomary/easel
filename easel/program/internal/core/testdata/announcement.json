@@ -1,0 +1,547 @@
+{
+ "easel": "4.0.0",
+ "format": 4,
+ "unit": "ABC101",
+ "origin": "https://canvas.example.edu",
+ "scraped_at": "2026-10-07T00:00:00Z",
+ "course": {
+  "id": 9,
+  "name": "ABC101_26se2 Test Unit",
+  "course_code": "ABC101_26se2",
+  "term": "2026 SEM-2",
+  "teachers": [
+   "Dr Tutor"
+  ],
+  "hide_final_grades": true,
+  "apply_group_weights": true,
+  "grading_scheme": {
+   "title": "7-Point Scale",
+   "data": [
+    [
+     "7",
+     0.85
+    ],
+    [
+     "6",
+     0.75
+    ],
+    [
+     "5",
+     0.65
+    ],
+    [
+     "4",
+     0.5
+    ],
+    [
+     "3",
+     0.4
+    ],
+    [
+     "2",
+     0.25
+    ],
+    [
+     "1",
+     0
+    ]
+   ]
+  },
+  "tabs": [
+   {
+    "label": "Echo360",
+    "type": "external",
+    "html_url": "https://canvas.example.edu/courses/9/external_tools/1"
+   }
+  ]
+ },
+ "staff": [
+  {
+   "id": 50,
+   "name": "Dr Tutor",
+   "sortable_name": "Tutor, Dr",
+   "roles": [
+    "Coordinator"
+   ]
+  }
+ ],
+ "groups": [
+  {
+   "id": 3,
+   "name": "Group 7",
+   "members": [
+    "Ann",
+    "Ben"
+   ]
+  }
+ ],
+ "inbox": [
+  {
+   "id": 11,
+   "subject": "Extension",
+   "last_at": "2026-09-02T00:00:00Z",
+   "messages": [
+    {
+     "author": "Dr Tutor",
+     "author_id": 50,
+     "staff": true,
+     "created_at": "2026-09-02T00:00:00Z",
+     "body": "Approved.",
+     "attachments": []
+    }
+   ]
+  }
+ ],
+ "modules": [
+  {
+   "id": 1,
+   "name": "Week 1: Basics",
+   "position": 1,
+   "items": [
+    {
+     "id": 11,
+     "type": "Page",
+     "title": "Welcome",
+     "page_url": "welcome",
+     "html_url": "https://canvas.example.edu/courses/9/pages/welcome",
+     "body_md": "Hello. Slides: [slides](FILE:502). Board: [Class board](https://padlet.com/abc/board).\n\n[Lecture 1.mp4](https://canvas.example.edu/media_attachments_iframe/77?embedded=true&type=video)\n\nTRANSCRIPT:att:77\n\nThe end.",
+     "updated_at": "2026-07-01T00:00:00Z"
+    },
+    {
+     "id": 12,
+     "type": "Assignment",
+     "title": "Assignment 1: Report [Individual] (20%)",
+     "content_id": 101,
+     "assignment_id": 101,
+     "html_url": "https://canvas.example.edu/courses/9/assignments/101"
+    },
+    {
+     "id": 13,
+     "type": "File",
+     "title": "diagram.png",
+     "content_id": 503,
+     "file_id": "503"
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "name": "Week 2: More",
+   "position": 2,
+   "items": [
+    {
+     "id": 21,
+     "type": "Page",
+     "title": "My notes",
+     "page_url": "my-notes",
+     "html_url": "https://canvas.example.edu/courses/9/pages/my-notes",
+     "body_md": "A Canvas page called My notes.",
+     "updated_at": "2026-07-02T00:00:00Z"
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Assessment information",
+   "position": 3,
+   "items": [
+    {
+     "id": 31,
+     "type": "Page",
+     "title": "Overview",
+     "page_url": "overview",
+     "html_url": "https://canvas.example.edu/courses/9/pages/overview",
+     "body_md": "Weights are on the Grades tab.",
+     "updated_at": "2026-07-03T00:00:00Z"
+    }
+   ]
+  }
+ ],
+ "assignments": [
+  {
+   "id": 101,
+   "name": "ABC101 Assignment 1: Report [Individual] (20%)",
+   "due_at": "2026-08-20T13:59:00Z",
+   "points_possible": 20,
+   "grading_type": "points",
+   "omit_from_final_grade": false,
+   "published": true,
+   "submission_types": [
+    "online_upload"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/101",
+   "assignment_group_id": 1,
+   "rubric": [
+    {
+     "id": "_c1",
+     "description": "Analysis",
+     "long_description": "Depth of analysis.",
+     "points": 10,
+     "use_range": false,
+     "ratings": [
+      {
+       "id": "r1a",
+       "description": "High Distinction",
+       "long_description": "Deep.",
+       "points": 10
+      },
+      {
+       "id": "r1b",
+       "description": "Credit",
+       "long_description": "Sound.",
+       "points": 6
+      },
+      {
+       "id": "r1c",
+       "description": "Fail",
+       "long_description": "Missing.",
+       "points": 0
+      }
+     ]
+    },
+    {
+     "id": "_c2",
+     "description": "Writing [clarity]",
+     "long_description": "Clear writing.",
+     "points": 10,
+     "use_range": true,
+     "ratings": [
+      {
+       "id": "r2a",
+       "description": "Excellent",
+       "long_description": "",
+       "points": 10
+      },
+      {
+       "id": "r2b",
+       "description": "Good",
+       "long_description": "",
+       "points": 7
+      },
+      {
+       "id": "r2c",
+       "description": "Poor",
+       "long_description": "",
+       "points": 3
+      }
+     ]
+    }
+   ],
+   "rubric_settings": {
+    "title": "Report rubric",
+    "points_possible": 20
+   },
+   "description_md": "Write a report. See [the template](FILE:501).",
+   "submission": {
+    "id": 7001,
+    "workflow_state": "graded",
+    "attempt": 1,
+    "submitted_at": "2026-08-19T10:00:00Z",
+    "graded_at": "2026-09-01T03:00:00Z",
+    "posted_at": "2026-09-01T03:00:00Z",
+    "score": 15,
+    "grade": "15",
+    "late": false,
+    "missing": false,
+    "excused": false,
+    "files": [
+     "601"
+    ],
+    "comments": [
+     {
+      "id": 1,
+      "author": "Dr Tutor",
+      "author_id": 50,
+      "staff": true,
+      "created_at": "2026-09-01T03:00:00Z",
+      "comment": "Good work.\nExpand section 2.",
+      "attachments": [
+       "602"
+      ]
+     }
+    ],
+    "rubric_assessment": {
+     "_c1": {
+      "rating_id": "r1a",
+      "points": 10,
+      "comments": "Strong analysis."
+     },
+     "_c2": {
+      "points": 5,
+      "comments": ""
+     }
+    }
+   }
+  },
+  {
+   "id": 102,
+   "name": "ABC101 Assignment 2: Build",
+   "due_at": "2026-10-30T13:59:00Z",
+   "points_possible": 40,
+   "grading_type": "points",
+   "published": true,
+   "submission_types": [
+    "online_upload"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/102",
+   "assignment_group_id": 2,
+   "rubric": [],
+   "description_md": "Build it.",
+   "submission": null
+  },
+  {
+   "id": 103,
+   "name": "Weekly quiz 1",
+   "due_at": "2026-08-01T13:59:00Z",
+   "points_possible": 5,
+   "grading_type": "points",
+   "published": true,
+   "submission_types": [
+    "online_quiz"
+   ],
+   "html_url": "https://canvas.example.edu/courses/9/assignments/103",
+   "assignment_group_id": 1,
+   "rubric": [],
+   "description_md": "",
+   "submission": {
+    "id": 7003,
+    "workflow_state": "graded",
+    "submitted_at": "2026-07-30T00:00:00Z",
+    "score": 5,
+    "files": [],
+    "comments": []
+   }
+  }
+ ],
+ "announcements": [
+  {
+   "id": 900,
+   "title": "Welcome",
+   "posted_at": "2026-07-01T00:00:00Z",
+   "author": "Dr Tutor",
+   "html_url": "https://canvas.example.edu/courses/9/discussion_topics/900",
+   "message_md": "Read [the brief](FILE:504) and watch [Lecture](https://canvas.example.edu/media_objects_iframe/m-1)\n\nTRANSCRIPT:obj:m-1\n\nand post on [Padlet](https://padlet.com/x).",
+   "attachments": [
+    "505"
+   ]
+  }
+ ],
+ "syllabus_md": "Classes run on [Zoom](https://zoom.us/j/1).",
+ "assignment_groups": [
+  {
+   "id": 1,
+   "name": "Assignments",
+   "position": 1,
+   "group_weight": 50,
+   "rules": {}
+  },
+  {
+   "id": 2,
+   "name": "Project",
+   "position": 2,
+   "group_weight": 20,
+   "rules": {}
+  },
+  {
+   "id": 4,
+   "name": "Final exam",
+   "position": 3,
+   "group_weight": 30,
+   "rules": {}
+  }
+ ],
+ "group_weights": true,
+ "extra_pages": [],
+ "extra_discussions": [],
+ "extra_files": [],
+ "files": {
+  "501": {
+   "id": "501",
+   "display_name": "Report template.docx",
+   "size": 10,
+   "content_type": "application/vnd.openxmlformats",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "502": {
+   "id": "502",
+   "display_name": "Week 1 slides (final).pdf",
+   "size": 12,
+   "content_type": "application/pdf",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "503": {
+   "id": "503",
+   "display_name": "diagram.png",
+   "size": 5,
+   "content_type": "image/png",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "601": {
+   "id": "601",
+   "display_name": "my report.pdf",
+   "size": 69,
+   "content_type": "application/pdf",
+   "updated_at": "2026-08-19T10:00:00Z",
+   "role": "submission",
+   "assignment_id": 101
+  },
+  "602": {
+   "id": "602",
+   "display_name": "feedback.docx",
+   "size": 8,
+   "content_type": "application/vnd.openxmlformats",
+   "updated_at": "2026-09-01T03:00:00Z",
+   "role": "feedback",
+   "assignment_id": 101
+  },
+  "504": {
+   "id": "504",
+   "display_name": "brief.pdf",
+   "size": 10,
+   "content_type": "application/pdf",
+   "updated_at": "2026-07-01T00:00:00Z"
+  },
+  "505": {
+   "id": "505",
+   "display_name": "notes.pdf",
+   "size": 10,
+   "content_type": "application/pdf",
+   "updated_at": "2026-07-01T00:00:00Z"
+  }
+ },
+ "feedback_candidates": [
+  {
+   "key": "7001-601",
+   "assignment_id": 101,
+   "file_id": "601",
+   "graded_at": "2026-09-01T03:00:00Z",
+   "posted_at": "2026-09-01T03:00:00Z"
+  }
+ ],
+ "api_status": {},
+ "fetch_ms": 1000,
+ "coverage": {
+  "words": 23,
+  "missing": 0,
+  "pages": [],
+  "by": {
+   "https://canvas.example.edu/courses/9/pages/welcome": [
+    11,
+    0
+   ],
+   "https://canvas.example.edu/courses/9/pages/my-notes": [
+    6,
+    0
+   ],
+   "https://canvas.example.edu/courses/9/pages/overview": [
+    6,
+    0
+   ],
+   "https://canvas.example.edu/courses/9/discussion_topics/900": [
+    12,
+    0
+   ],
+   "https://canvas.example.edu/courses/9/assignments/syllabus": [
+    4,
+    0
+   ]
+  }
+ },
+ "media": {
+  "att:77": {
+   "kind": "attachment",
+   "id": "77",
+   "title": "Lecture 1.mp4",
+   "status": 200,
+   "tracks": [
+    {
+     "id": 1,
+     "kind": "subtitles",
+     "locale": "en-GB",
+     "content": "WEBVTT\n\nNOTE made up for the tests\n\n1\n00:00:01.000 --> 00:00:03.000\n<v Lecturer>Welcome to week one.</v>\n\n2\n00:00:03.000 --> 00:00:05.000\nWelcome to week one. Today we cover\n\n3\n00:00:05.000 --> 00:00:07.000\nToday we cover networks &amp; graphs.\n\n4\n00:00:12.000 --> 00:00:14.000\nAfter a long pause, we continue\n\n5\n00:00:14.500 --> 00:01:15.000\nwith a second paragraph that runs past a minute and has no sentence end yet\n\n6\n00:01:15.000 --> 00:01:17.000\nuntil here.\n\n7\n00:01:17.500 --> 00:01:19.000\nA third paragraph starts.\n"
+    }
+   ]
+  },
+  "obj:m-1": {
+   "kind": "object",
+   "id": "m-1",
+   "title": "Lecture",
+   "status": 200,
+   "tracks": [
+    {
+     "id": 1,
+     "kind": "subtitles",
+     "locale": "en",
+     "content": "WEBVTT\n\nNOTE made up for the tests\n\n1\n00:00:01.000 --> 00:00:03.000\n<v Lecturer>Welcome to week one.</v>\n\n2\n00:00:03.000 --> 00:00:05.000\nWelcome to week one. Today we cover\n\n3\n00:00:05.000 --> 00:00:07.000\nToday we cover networks &amp; graphs.\n\n4\n00:00:12.000 --> 00:00:14.000\nAfter a long pause, we continue\n\n5\n00:00:14.500 --> 00:01:15.000\nwith a second paragraph that runs past a minute and has no sentence end yet\n\n6\n00:01:15.000 --> 00:01:17.000\nuntil here.\n\n7\n00:01:17.500 --> 00:01:19.000\nA third paragraph starts.\n"
+    }
+   ]
+  }
+ },
+ "refs": {
+  "https://canvas.example.edu/courses/9/pages/welcome": [
+   {
+    "kind": "file",
+    "id": "502",
+    "title": "slides"
+   },
+   {
+    "kind": "external",
+    "id": "https://padlet.com/abc/board",
+    "title": "Class board"
+   },
+   {
+    "kind": "media",
+    "id": "att:77",
+    "title": "Lecture 1.mp4"
+   }
+  ],
+  "https://canvas.example.edu/courses/9/discussion_topics/900": [
+   {
+    "kind": "file",
+    "id": "504",
+    "title": "the brief"
+   },
+   {
+    "kind": "media",
+    "id": "obj:m-1",
+    "title": "Lecture"
+   },
+   {
+    "kind": "external",
+    "id": "https://padlet.com/x",
+    "title": "Padlet"
+   }
+  ],
+  "https://canvas.example.edu/courses/9/assignments/syllabus": [
+   {
+    "kind": "external",
+    "id": "https://zoom.us/j/1",
+    "title": "Zoom"
+   }
+  ]
+ },
+ "stamps": {
+  "page:welcome": {
+   "s": "2026-07-01T00:00:00Z",
+   "b": [
+    "https://canvas.example.edu/courses/9/pages/welcome"
+   ]
+  },
+  "page:my-notes": {
+   "s": "2026-07-02T00:00:00Z",
+   "b": [
+    "https://canvas.example.edu/courses/9/pages/my-notes"
+   ]
+  },
+  "page:overview": {
+   "s": "2026-07-03T00:00:00Z",
+   "b": [
+    "https://canvas.example.edu/courses/9/pages/overview"
+   ]
+  }
+ },
+ "check": {
+  "mode": "full",
+  "reason": "first"
+ }
+}
