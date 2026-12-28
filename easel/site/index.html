@@ -2,228 +2,83 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>easel: your Canvas units as Markdown notes</title>
-<meta name="description" content="easel copies your Canvas units into Markdown notes: weeks, assessments, rubrics, marks, feedback, grades, lecture transcripts and slides, in one folder per unit. Install it with one command.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#a3adb0">
+<title>easel: your Canvas units, kept as notes</title>
+<meta name="description" content="easel copies your Canvas units into tidy notes: every week, brief, rubric, mark and piece of feedback, in one folder for each unit.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="easel">
-<meta property="og:description" content="Your Canvas units, as clean Markdown notes. Weeks, assessments, rubrics, marks, feedback and grades, in one folder per unit.">
+<meta property="og:description" content="Your Canvas units, kept as notes.">
 <meta property="og:url" content="https://adamalshoomary.github.io/easel/">
 <meta property="og:image" content="https://adamalshoomary.github.io/easel/card.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="An oak easel in a sunlit room. Its canvas holds a painted grid with one square for each week.">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23b5532e'/%3E%3Ctext x='16' y='23' font-family='Helvetica,Arial,sans-serif' font-size='20' font-weight='700' fill='white' text-anchor='middle'%3Ee%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ece7dc'/%3E%3Cpath fill='%23345b8c' d='M6 6h6v6H6z'/%3E%3Cpath fill='%23c08a2e' d='M13 6h6v6h-6z'/%3E%3Cpath fill='%234f7a66' d='M20 6h6v6h-6z'/%3E%3Cpath fill='%23a34a4c' d='M6 13h6v6H6z'/%3E%3Cpath fill='%2362646f' d='M13 13h6v6h-6z'/%3E%3Cpath fill='%23ff4a1c' d='M6 20h20v6H6z'/%3E%3C/svg%3E">
+<link rel="modulepreload" href="room/room.js">
 <style>
-  :root {
-    --bg: #faf8f5; --fg: #1f2328; --muted: #59636e; --panel: #ffffff; --line: #e4dfd7;
-    --accent: #b5532e; --accent-fg: #ffffff; --code: #f3efe9;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1115; --fg: #e6e8eb; --muted: #9aa3ad; --panel: #171a20; --line: #2a2f37;
-      --accent: #e07a52; --accent-fg: #14161a; --code: #1e222a;
-    }
-  }
+  :root { --wall: #a3adb0; --ink: #1a1d1e; --linen: #ece7dc; --bright: #ff4a1c; }
   * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body {
-    margin: 0; background: var(--bg); color: var(--fg);
-    font: 18px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  }
-  main { max-width: 980px; margin: 0 auto; padding: 72px 24px 56px; }
-  a { color: var(--accent); }
-  a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-  code, pre { font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  pre { background: var(--code); border-radius: 10px; padding: 14px 16px; margin: 0; overflow-x: auto; }
-  h2 { font-size: 30px; line-height: 1.15; letter-spacing: -0.025em; margin: 0 0 20px; }
-  h3 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
-  p { margin: 0 0 14px; }
-  section { margin: 0 0 80px; }
-  .muted { color: var(--muted); }
+  html, body { margin: 0; height: 100%; background: var(--wall); }
+  body { color: var(--ink); font: 400 17px/1.4 "Helvetica Neue", Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
+  .js body { overflow: hidden; }
+  #room { position: fixed; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity .5s ease; }
+  .live #room { opacity: 1; }
+  .sr, .live .words { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .js:not(.live):not(.plain) .words, .js:not(.live):not(.plain) nav, .js:not(.live):not(.plain) .command { opacity: 0; }
 
-  /* Top */
-  header { display: grid; grid-template-columns: 0.72fr 1.28fr; gap: 44px; align-items: center; margin: 0 0 80px; }
-  header h1 { font-size: 96px; line-height: 0.9; letter-spacing: -0.05em; margin: 0 0 22px; font-weight: 800; }
-  header .lead { font-size: 28px; line-height: 1.25; letter-spacing: -0.015em; margin: 0 0 14px; font-weight: 500; }
-  header .sub { color: var(--muted); font-size: 17px; margin: 0; }
-    .tree { white-space: pre; font-size: 15px; line-height: 1.8; padding: 24px 26px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 24px 48px -28px rgba(0,0,0,.35); border-radius: 16px; }
-  .tree .d { color: var(--accent); font-weight: 600; }
-  .tree .c { color: var(--muted); }
+  /* With the room running, the links lie unseen over the painting. */
+  .live nav a, .live nav button { all: unset; position: fixed; z-index: 1; cursor: pointer; color: transparent; font-size: 1px; overflow: hidden; user-select: none; border-radius: 3px; touch-action: manipulation; }
+  .live nav :focus-visible { outline: 3px solid var(--ink); outline-offset: 4px; }
+  .live .command { display: none; }
 
-  /* Install */
-  .panel {
-    background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 20px; padding: 40px 44px;
-    display: grid; grid-template-columns: 0.8fr 1.2fr; gap: 40px; align-items: center;
-    box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 24px 48px -32px rgba(0,0,0,.3);
-  }
-  .panel h2 { margin: 0 0 12px; font-size: 32px; }
-  .panel p { margin: 0; font-size: 17px; color: var(--muted); max-width: 360px; }
-  .big {
-    display: flex; justify-content: space-between; align-items: center; gap: 16px;
-    background: var(--accent); color: var(--accent-fg); text-decoration: none;
-    font-weight: 700; font-size: 19px; letter-spacing: -0.01em; padding: 18px 22px; border-radius: 12px;
-    transition: transform .12s ease, filter .12s ease;
-  }
-  .big:hover { transform: translateY(-1px); filter: brightness(1.05); }
-  .big span { font-size: 22px; line-height: 1; opacity: .9; }
-  .alt { display: block; margin: 14px 2px 22px; font-size: 15px; font-weight: 500; color: var(--muted); }
-  .alt:hover { color: var(--accent); }
-  .os { display: inline-flex; gap: 4px; padding: 4px; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); }
-  .os button { font: inherit; font-size: 14px; font-weight: 600; padding: 6px 14px; border: 0; border-radius: 999px; background: none; color: var(--muted); cursor: pointer; }
-  .os button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); }
-  .copy { display: flex; gap: 8px; align-items: stretch; }
-  .copy code { flex: 1; background: var(--code); border-radius: 10px; padding: 13px 14px; overflow-wrap: anywhere; font-size: 14px; }
-  .hint { margin: 14px 2px 0; font-size: 15px; color: var(--muted); }
-  .copy button {
-    font: inherit; font-size: 14px; font-weight: 600; padding: 0 16px; border-radius: 10px; cursor: pointer;
-    border: 1px solid var(--line); background: var(--panel); color: var(--fg);
-  }
-  .copy button:hover { border-color: var(--muted); }
-  .chips { list-style: none; margin: 22px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 10px; }
-  .chips li { border: 1px solid var(--line); border-radius: 999px; padding: 8px 16px; font-size: 15px; color: var(--muted); background: var(--panel); }
-  .chips li::before { content: "✓ "; color: var(--accent); font-weight: 700; }
-  .chips a { color: var(--fg); }
-  details { margin: 18px 0 0; }
-  summary { cursor: pointer; font-weight: 600; color: var(--muted); }
-  details p { margin: 14px 0 6px; }
-  details .alt { margin: 4px 2px 0; }
-  details pre { margin: 0 0 10px; }
-
-  /* Run */
-  .run p { max-width: 620px; }
-  .term { background: #15181d; color: #e6e8eb; border-radius: 18px; overflow: hidden; margin: 24px 0 28px; box-shadow: 0 30px 60px -40px rgba(0,0,0,.6); border: 1px solid rgba(255,255,255,.06); }
-  .term .bar { display: flex; gap: 8px; padding: 14px 18px; border-bottom: 1px solid rgba(255,255,255,.08); }
-  .term .bar i { width: 12px; height: 12px; border-radius: 50%; background: #3a3f48; }
-  .term pre { background: none; padding: 26px 24px 30px; font-size: 17px; color: inherit; }
-  .term .pr { color: var(--accent); font-weight: 700; margin-right: 12px; }
-  .term .cmd { color: #fff; }
-  .three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
-  .three b { display: block; font-size: 17px; margin: 0 0 6px; }
-  .three span { color: var(--muted); font-size: 16px; line-height: 1.5; }
-
-  footer { margin-top: 8px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--muted); font-size: 15px; }
-
-  @media (max-width: 720px) {
-    main { padding: 44px 16px 40px; }
-    header { grid-template-columns: 1fr; gap: 28px; margin-bottom: 64px; }
-    header h1 { font-size: 68px; }
-    header .lead { font-size: 24px; }
-    h2 { font-size: 26px; }
-    section { margin-bottom: 72px; }
-    .panel { grid-template-columns: 1fr; gap: 26px; padding: 28px 22px; }
-    .panel h2 { font-size: 28px; }
-    .term pre { font-size: 14px; padding: 20px 16px 22px; }
-    .three { grid-template-columns: 1fr; gap: 18px; }
-    .tree { font-size: 14px; padding: 16px 18px; }
-    .tree .c { display: none; }
-  }
-  @media (max-width: 420px) {
-    .copy { flex-direction: column; }
-    .copy button { padding: 10px 16px; }
-  }
+  /* The plain page: one still picture, the same words and the same links. */
+  .plain body, html:not(.js) body { overflow: auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 30px; min-height: 100%; height: auto; padding: 32px 24px; text-align: center; }
+  .plain body::before, html:not(.js) body::before { content: ""; width: min(100%, 860px); aspect-ratio: 2; border-radius: 6px; background: url(room/plain.jpg) center / cover; }
+  .plain #room, html:not(.js) #room { display: none; }
+  .words h1 { margin: 0; font-size: clamp(52px, 9vw, 84px); font-weight: 500; line-height: 1; letter-spacing: -.045em; }
+  .words p { margin: 12px 0 0; font-size: clamp(20px, 3vw, 26px); }
+  .plain nav, html:not(.js) nav { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 14px 30px; }
+  .plain nav a, .plain nav button, html:not(.js) nav a { font: inherit; color: inherit; background: none; border: 0; padding: 8px 0; cursor: pointer; text-decoration: underline; text-underline-offset: 4px; }
+  .plain nav #install, html:not(.js) nav #install { background: #d93a0f; color: #fff; padding: 15px 34px; font-size: 20px; font-weight: 500; text-decoration: none; border-radius: 2px; }
+  .plain nav :focus-visible, html:not(.js) nav :focus-visible { outline: 3px solid var(--ink); outline-offset: 4px; }
+  html:not(.js) #copy { display: none; }
+  .command { margin: 0; max-width: 100%; font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
+  .command[hidden] { display: none; }
+  @media (prefers-reduced-motion: reduce) { #room { transition: none; } }
 </style>
+<script>document.documentElement.classList.add("js");</script>
 </head>
 <body>
-<main>
-  <header>
-    <div>
-      <h1>easel</h1>
-      <p class="lead">Your Canvas units, as clean Markdown notes.</p>
-      <p class="sub">Weeks, assessments, rubrics, marks, feedback, grades, lecture transcripts and slides, in one folder per unit. For Obsidian or any Markdown app. Run it again any time: your own notes stay.</p>
-    </div>
-    <pre class="tree"><span class="d">IFB220 Introduction to AI/</span>
-├── INDEX.md          <span class="c">next due date, every assessment</span>
-├── <span class="d">1 Course Info/</span>    <span class="c">staff, groups, announcements, Inbox</span>
-├── <span class="d">2 Assessments/</span>    <span class="c">brief, rubric, mark, feedback</span>
-│   └── Grades.md     <span class="c">the mark you need for each grade</span>
-├── <span class="d">3 Weeks/</span>          <span class="c">one note per week</span>
-└── <span class="d">Files/</span>            <span class="c">your files, feedback PDFs,
-                      transcripts, slide text</span></pre>
-  </header>
+<canvas id="room" aria-hidden="true"></canvas>
 
-  <section id="install">
-    <div class="panel">
-      <div>
-        <h2>Install</h2>
-        <p>One command in a terminal. It installs the easel command, and the easel skill for Claude Code, Codex and Antigravity CLI. It asks once before it adds easel to your command path.</p>
-      </div>
-      <div>
-        <div class="os" role="group" aria-label="Your system">
-          <button type="button" id="os-unix" aria-pressed="true">macOS or Linux</button>
-          <button type="button" id="os-win" aria-pressed="false">Windows</button>
-        </div>
-        <div class="copy">
-          <code id="line">curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh</code>
-          <button id="copy" type="button">Copy</button>
-        </div>
-        <p class="hint" id="where">Paste it into Terminal and press Return.</p>
-      </div>
-    </div>
-    <ul class="chips" aria-label="You need">
-      <li>Chrome or Edge</li>
-      <li>Python 3.8 or newer</li>
-      <li>macOS, Windows or Linux</li>
-    </ul>
-    <details>
-      <summary>Other ways to install</summary>
-      <p>In Claude Code. It opens with the install line typed in:</p>
-      <a class="alt" href="claude://code/new?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">Open in the Claude Code app →</a>
-      <a class="alt" href="claude-cli://open?q=Install%20easel%20from%20https%3A%2F%2Fgithub.com%2Fadamalshoomary%2Feasel.">Open Claude Code in a terminal →</a>
-      <p>With Node.js, on any system. Then type <code>/easel</code> and your unit codes in Claude Code once:</p>
-      <pre>npx skills add adamalshoomary/easel -g</pre>
-    </details>
-  </section>
-
-  <section class="run">
-    <h2>Then run it</h2>
-    <p>Open a new terminal. Type easel and your unit codes.</p>
-    <div class="term" aria-label="Example command">
-      <div class="bar"><i></i><i></i><i></i></div>
-      <pre><span class="pr">❯</span><span class="cmd">easel IFB201 IFB220</span></pre>
-    </div>
-    <div class="three">
-      <div><b>First run</b><span>easel asks for your Canvas address and your notes folder. Then it opens a browser window on Canvas: sign in there once.</span></div>
-      <div><b>Later runs</b><span>No window and no clicks. easel keeps its sign-in in its own Chrome profile.</span></div>
-      <div><b>No saved sign-in</b><span>Run <code>easel bookmark</code>. Each update then takes one click on a bookmark in your Chrome.</span></div>
-    </div>
-    <p class="hint">In Claude Code, type <code>/easel IFB201 IFB220</code> instead. In Codex, type <code>$easel IFB201 IFB220</code>. In Antigravity CLI, start <code>agy</code> in your home folder, then type <code>/easel IFB201 IFB220</code>. The agent runs the same command.</p>
-  </section>
-
-  <footer>
-    <p><a href="https://github.com/adamalshoomary/easel">easel on GitHub</a>, with privacy notes and limits · Tested live on macOS with QUT Canvas · MIT licence</p>
-  </footer>
+<main class="words">
+  <h1 id="name">easel</h1>
+  <p id="tag"><span>Your Canvas units,</span> <span>kept as notes.</span></p>
 </main>
+
+<nav aria-label="Install easel">
+  <!-- The way in. When easel is in Google's store, put its store address here. Nothing else changes. -->
+  <a id="install" data-label="Install" href="https://github.com/adamalshoomary/easel#install">Install easel</a>
+  <button id="copy" type="button" data-label="Command">Copy the install command</button>
+  <a id="github" data-label="GitHub" href="https://github.com/adamalshoomary/easel">easel on GitHub</a>
+</nav>
+<p class="command" id="line">curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh</p>
+<p class="sr" id="say" role="status" aria-live="polite"></p>
+
 <script>
-  const LINES = {
-    unix: ["curl -fsSL https://github.com/adamalshoomary/easel/releases/latest/download/install.sh | sh", "Paste it into Terminal and press Return."],
-    win: ["irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex", "Paste it into PowerShell and press Enter."],
-  };
-  const line = document.getElementById("line");
-  function show(os) {
-    line.textContent = LINES[os][0];
-    document.getElementById("where").textContent = LINES[os][1];
-    document.getElementById("os-unix").setAttribute("aria-pressed", String(os === "unix"));
-    document.getElementById("os-win").setAttribute("aria-pressed", String(os === "win"));
-  }
-  document.getElementById("os-unix").addEventListener("click", () => show("unix"));
-  document.getElementById("os-win").addEventListener("click", () => show("win"));
-  if (/Win/.test(navigator.platform || navigator.userAgent)) show("win");
-  document.getElementById("copy").addEventListener("click", async (e) => {
-    try {
-      await navigator.clipboard.writeText(line.textContent);
-      e.target.textContent = "Copied";
-    } catch (err) {
-      const range = document.createRange();
-      range.selectNodeContents(line);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-      e.target.textContent = /Mac/.test(navigator.platform) ? "Press Cmd+C" : "Press Ctrl+C";
-    }
-    setTimeout(() => { e.target.textContent = "Copy"; }, 2000);
-  });
+  // The command for this computer's system, copied by the small word beside GitHub.
+  (function () {
+    var win = /Win/.test(navigator.platform || navigator.userAgent), line = document.getElementById("line"), say = document.getElementById("say"), timer;
+    if (win) line.textContent = "irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex";
+    document.getElementById("copy").addEventListener("click", function () {
+      var tell = function (text) { say.textContent = text; dispatchEvent(new CustomEvent("easel:said", { detail: text })); clearTimeout(timer); timer = setTimeout(function () { say.textContent = ""; dispatchEvent(new CustomEvent("easel:said", { detail: "" })); }, 4000); };
+      var place = win ? "PowerShell" : "Terminal";
+      navigator.clipboard.writeText(line.textContent).then(function () { tell("Copied. Paste in " + place + "."); }, function () { tell("Copy failed. See GitHub."); });
+    });
+  })();
 </script>
+<script type="module" src="room/room.js"></script>
 </body>
 </html>
