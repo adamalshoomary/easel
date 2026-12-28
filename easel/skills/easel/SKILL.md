@@ -9,7 +9,7 @@ allowed-tools: Bash, Read, AskUserQuestion, mcp__claude-in-chrome__tabs_context_
 
 Run every step yourself, in this session. Do not spawn subagents. Do not read, explain or change the code. A normal run takes two or three tool calls. Keep messages to the user short and plain.
 
-The easel command does the whole update. It reads Canvas in its own Chrome, with a sign-in that it keeps on this computer. This file starts the command and passes its questions to the user.
+The easel command does the whole update. It reads Canvas in its own Chrome or Edge window, with a sign-in that it keeps on this computer. This file starts the command and passes its questions to the user.
 
 ## Terms
 
@@ -46,15 +46,15 @@ EASEL <UNIT CODES> --agent --background --canvas "<CANVAS URL>" --root "<NOTES F
 Read every line of the output, and act on each of these lines:
 
 - `easel updated` or `easel repaired`: tell the user that line in one sentence.
-- `BOOKMARK_CLICK:`: tell the user the instruction after the colon, in plain words. For example: "Click the easel bookmark on any Canvas page in Chrome."
-- `If Chrome asks where to save a file`: tell the user to click **Save** in that box.
+- `BOOKMARK_CLICK:`: tell the user the instruction after the colon, in plain words. For example: "Click the easel bookmark on any Canvas page."
+- `If the browser asks where to save a file`: tell the user to click **Save** in that box.
 - `CANVAS_NEEDED`: ask the user for the Canvas address with `AskUserQuestion`. Then run step 2 again with `--canvas`.
 - `ROOT_NEEDED`: ask the user for the notes folder. Do not look for the folder yourself. Then run step 2 again with `--root`.
 - `WRONG_SITE`: the unit folder belongs to another Canvas site. Tell the user the line, and ask which Canvas address or notes folder they meant. Then run step 2 again.
 - `SIGNIN_NEEDED`: go to "First sign-in".
-- `CHROME_NEEDED` or `NO_KEYRING`: easel cannot use its own Chrome on this computer. Read `<kit>/claude-in-chrome.md` and follow it.
+- `CHROME_NEEDED` or `NO_KEYRING`: easel cannot use a browser of its own on this computer. Read `<kit>/claude-in-chrome.md` and follow it.
 - `BUSY`: tell the user that another easel run is going on. Stop.
-- `SANDBOXED`: your agent ran easel inside its sandbox. Run the same command again outside the sandbox. If the user must approve that, tell the user that easel needs it to open Chrome, read Canvas and write the notes. Run every later easel command outside the sandbox too.
+- `SANDBOXED`: your agent ran easel inside its sandbox. Run the same command again outside the sandbox. If the user must approve that, tell the user that easel needs it to open its browser, read Canvas and write the notes. Run every later easel command outside the sandbox too.
 
 If the last line starts with `STILL_RUNNING:`, the update goes on. Run the wait command that the line names, with a Bash timeout of 600000. Read its output in the same way.
 
@@ -75,22 +75,22 @@ If the output has a line that starts with `easel` and a version number, then a c
 
 ## First sign-in
 
-easel keeps its own Canvas sign-in in a Chrome profile on this computer. The first run needs the user to sign in once.
+easel keeps its own Canvas sign-in in a browser profile on this computer. The first run needs the user to sign in once.
 
-1. Tell the user: "easel opens a Chrome window on Canvas. Sign in there once with your university account, and easel keeps the sign-in for later runs. If the page offers another account, such as a school, work or government account, choose Use another account and type your university email. To keep no sign-in, close the window."
+1. Tell the user: "easel opens a browser window on Canvas. Sign in there once with your university account, and easel keeps the sign-in for later runs. If the page offers another account, such as a school, work or government account, choose Use another account and type your university email. To keep no sign-in, close the window."
 2. Run `EASEL signin --agent --canvas "<CANVAS URL>"` with a Bash timeout of 600000. Leave out `--canvas` if you do not have the address.
 3. If the output contains `Signed in to Canvas`, go back to step 2.
 4. If the output says that the sign-in page shows a Microsoft error, tell the user that line in plain words.
 5. Otherwise, ask the user with `AskUserQuestion`: "The sign-in window closed. How should easel read Canvas?" Offer these options:
    - "Sign in again": easel keeps a sign-in for later runs. Go back to item 2.
-   - "Use a bookmark": easel uses the user's everyday Chrome and keeps no sign-in. Each run takes one click in Chrome. Go to "Set up the bookmark".
+   - "Use a bookmark": easel uses the user's everyday browser and keeps no sign-in. Each run takes one click there. Go to "Set up the bookmark".
 6. Never type a password, a code or any account detail for the user.
 
 ## Set up the bookmark
 
 1. Run `EASEL bookmark --agent --canvas "<CANVAS URL>"`.
 2. The output starts with `BOOKMARK_ADD`, and it names a page that starts with `file://`.
-3. Tell the user to open that page in Google Chrome and to follow its steps: show the bookmarks bar, then drag the **easel** button to it.
+3. Tell the user to open that page in Chrome or Edge and to follow its steps: show the bookmarks bar, then drag the **easel** button to it.
 4. Ask the user with `AskUserQuestion` whether the bookmark is in the bookmarks bar. Offer "Done" and "Stop".
 5. If the user chooses "Done", go back to step 2. The run asks for a click on a Canvas page.
 

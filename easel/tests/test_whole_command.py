@@ -65,7 +65,7 @@ class WholeCommand(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp(prefix="easel-q28-home-"))
         self.root = Path(tempfile.mkdtemp(prefix="easel-q28-notes-"))
         self.marker = self.home.name          # in every command line of this test's Chrome
-        self.profile = self.home / "chrome"
+        self.profile = self.home / ("edge" if easel.is_edge(exe) else "chrome")
         easel.make_profile(self.profile)      # the profile that a student's first sign-in leaves
         self.site = fake_canvas.FakeCanvas()
         self.unit = self.root / fake_canvas.FOLDER
@@ -129,7 +129,7 @@ class WholeCommand(unittest.TestCase):
         """This test's Chrome processes, as (pid, is the browser process)."""
         if os.name == "nt":
             out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                                  "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                                  "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | " % self.exe.name +
                                   "ForEach-Object { [string]$_.ProcessId + ' ' + $_.CommandLine }"],
                                  capture_output=True, universal_newlines=True, timeout=120).stdout
         else:
@@ -309,36 +309,7 @@ class WholeCommand(unittest.TestCase):
         """Q50: each marked document opens in Chrome as a page of its own, and all of them reach the notes. The pages come
         from a made-up document viewer. Chrome sends every name that ends in .localhost to this computer."""
         import types
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        class Viewer(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def answer(self, body, ctype="application/json"):
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                part = urllib.parse.urlsplit(self.path).path.split("/")
-                if part[1] == "doc":
-                    page = f"<!doctype html><title>x</title><script>setTimeout(() => {{ window.DocViewer = {{accessToken: '{part[2]}', documentId: '{part[2]}'}}; }}, 200)</script>"
-                    return self.answer(page.encode(), "text/html")
-                if part[-1] == "annotations":
-                    return self.answer(json.dumps({"data": [{"id": "1", "type": "point", "contents": "on " + part[3]}]}).encode())
-                if part[-1] == "is_ready":
-                    return self.answer(b'{"ready": true}')
-                if part[1] == "pdf":
-                    return self.answer(b"%PDF " + part[2].encode(), "application/pdf")
-                self.send_error(404)
-
-            def do_POST(self):
-                link = self.path.endswith("single-use-download-link")
-                self.answer(json.dumps({"singleUseDownloadUrl": "/pdf/" + self.path.split("/")[3]} if link else {"mergedDocumentId": "m"}).encode())
-        site = ThreadingHTTPServer(("127.0.0.1", 0), Viewer)
+        site = fake_canvas.QuickHTTPServer(("127.0.0.1", 0), fake_canvas.Viewer)
         threading.Thread(target=site.serve_forever, daemon=True).start()
         docs = [{"key": k, "url": f"http://canvadocs.localhost:{site.server_port}/doc/{k}"} for k in ("one", "two", "three")]
         downloads, feedback = self.home / "downloads", self.home / "feedback"
@@ -513,7 +484,7 @@ class WholeCommand(unittest.TestCase):
         self.assertIn("full read", out)
         self.assertIn("finished reading Canvas", self.waiting_note(tab, "easel: reading"))
         self.assertEqual({m for m, path in site.requests if not (m == "GET" or path == "/api/graphql")}, set(), "reads only")
-        self.assertFalse((self.home / "chrome" / "Default" / "Cookies").exists(), "a bookmark run keeps no sign-in")
+        self.assertFalse((self.profile / "Default" / "Cookies").exists(), "a bookmark run keeps no sign-in")
         first = self.notes()
         self.assertNotes(self.expected(), self.masked(first), "bookmark first run")
 

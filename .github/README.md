@@ -23,7 +23,7 @@ IFB220 Introduction to AI/
 └── Files/              attachments, submissions, feedback PDFs, transcripts, slide text
 ```
 
-You need Google Chrome and Python 3.8 or newer, on macOS, Windows or Linux.
+You need Google Chrome or Microsoft Edge, and Python 3.8 or newer, on macOS, Windows or Linux.
 
 ## Install
 
@@ -70,7 +70,7 @@ In a terminal, type `easel` and your unit codes:
 easel IFB201 IFB220
 ```
 
-The first time, easel asks for your Canvas address, such as `https://canvas.qut.edu.au`, and the folder for your notes. Then it opens a Chrome window on Canvas. Sign in there once. easel keeps that sign-in, and later runs open no window and need no click.
+The first time, easel asks for your Canvas address, such as `https://canvas.qut.edu.au`, and the folder for your notes. Then it opens a browser window on Canvas. Sign in there once. easel keeps that sign-in, and later runs open no window and need no click.
 
 In Claude Code, type `/easel IFB201 IFB220` instead. Claude runs the same command and shows you the summary.
 
@@ -100,8 +100,8 @@ To let easel keep its own sign-in again, run `easel signin`.
 
 ## Privacy and limits
 
-- easel runs on your computer. Canvas data goes from Chrome to your notes folder.
-- easel keeps its Canvas sign-in in its own Chrome profile, in `.easel/chrome` in your home folder. Chrome encrypts it with a key in your system keychain. easel does not open your everyday Chrome profile for this.
+- easel runs on your computer. Canvas data goes from your browser to your notes folder.
+- easel keeps its Canvas sign-in in its own browser profile, in `.easel` in your home folder. The browser encrypts it with a key in your system keychain. easel does not open your everyday profile for this.
 - On Linux without a desktop keyring, easel keeps no sign-in. Use the bookmark there.
 - In a bookmark run, easel reads one setting of your everyday Chrome, the download folder, to find the marked feedback file that Chrome saves.
 - After your yes, the installer adds one line to your shell settings file, or easel's folder to your Windows user setting. This is the only change easel makes outside its own files.

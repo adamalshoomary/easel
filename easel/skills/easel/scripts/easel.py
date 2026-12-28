@@ -182,6 +182,27 @@ def short_name(title, limit=70):
     return cut.rstrip(" ,-–(") or head
 
 
+# The longest path below the notes folder that easel can write, in the units that Windows counts. None: any length.
+# The command writes any length. A browser on Windows gets 259 for a whole path, so the Chrome extension measures what
+# is left for easel and sets this (Q63).
+ROOM = None
+
+
+def units16(s):
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def fit(root: Path, folder: Path, stem, tail):
+    """folder / (stem + tail). When that is longer than ROOM, the stem loses its end. Links keep the full name as their text."""
+    if ROOM is not None:
+        left = max(8, ROOM - units16(folder.relative_to(root).as_posix() + "/" + tail))
+        if units16(stem) > left:
+            while units16(stem) > left:
+                stem = stem[:-1]
+            stem = stem.rstrip(" ,-–(._~") or stem
+    return folder / (stem + tail)
+
+
 def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
@@ -1077,6 +1098,16 @@ class Planner:
         self.quiz_items = {}
         self.pages = []
 
+    def fit(self, folder, stem, tail):
+        return fit(self.u.root, folder, stem, tail)
+
+    def stem(self, title):
+        """The file name of a note, without its ending. A short ROOM leaves 40 characters for each file in the note's own folder."""
+        if ROOM is None:
+            return short_name(title)
+        used = units16(self.T.relative_to(self.u.root).as_posix() + "/Files//Your submission/")
+        return short_name(title, max(20, min(70, ROOM - used - 40)))
+
     # ---- existing notes on disk
     def existing_notes(self):
         ex = []
@@ -1758,8 +1789,8 @@ class Planner:
             if p is None and self.T:
                 p = note["from"] = match(note)
             note["existing"] = p is not None
-            stem = short_name(note.get("file_name") or clean_name(note["title"]))
-            canon = self.T / note["dir"] / f"{stem}.md"
+            stem = self.stem(note.get("file_name") or clean_name(note["title"]))
+            canon = self.fit(self.T / note["dir"], stem, ".md")
             # Q35: a week note in a file named for a different week moves to its own name.
             heal = p is not None and other_week(note, p)
             if p is None or heal:
@@ -1767,7 +1798,7 @@ class Planner:
                 while str(canon).lower() in taken or str(canon).lower() in user_paths or \
                         (canon.exists() and (heal or (str(canon) in self.ex_by_path and self.ex_by_path[str(canon)]["used"]))):
                     extra = f" ({note['asg_id']})" if note["kind"] == "assessment" and k == 2 else f" ({k})"
-                    canon = self.T / note["dir"] / f"{stem}{extra}.md"
+                    canon = self.fit(self.T / note["dir"], stem, f"{extra}.md")
                     k += 1
                 if not heal and canon.exists() and str(canon) in self.ex_by_path and self.ex_by_path[str(canon)]["ours"]:
                     self.ex_by_path[str(canon)]["used"] = True
@@ -1802,8 +1833,8 @@ class Planner:
                 if note["kind"] != "week":
                     continue
                 path = Path(note["path"])
-                stem = short_name(clean_name(note["title"]))
-                canon = path.with_name(f"{stem}.md")
+                stem = self.stem(clean_name(note["title"]))
+                canon = self.fit(path.parent, stem, ".md")
                 if not re.fullmatch(re.escape(stem) + r" \(\d+\)", path.stem):
                     continue
                 leaving = {str(n["rename_from"]).lower() for n in self.notes if n.get("rename_from")}
@@ -1871,7 +1902,7 @@ class Planner:
                 self.fplan[fid] = {"action": "media", "size": meta.get("size") or 0}
                 continue
             name, size = clean_file_name(meta["display_name"]), meta.get("size")
-            canon = folder / name
+            canon = self.fit(folder, *os.path.splitext(name))
             op, rec = old_paths.get(fid), old_recs.get(fid) or {}
             # Before 5.0.0 easel saved Canvas's web page in place of a locked file. Such a copy is removed (owner,
             # 2026-10-19), unless the student changed it since easel wrote it. A note left as it was keeps its link.
@@ -1904,9 +1935,9 @@ class Planner:
                     edited = True
                 if edited:
                     st, ext = os.path.splitext(op.name)
-                    beside = op.with_name(f"{st} (Canvas {TODAY}){ext}")
+                    beside = self.fit(op.parent, st, f" (Canvas {TODAY}){ext}")
                     if beside.exists():
-                        beside = op.with_name(f"{st} (Canvas {TODAY})-{fid}{ext}")
+                        beside = self.fit(op.parent, st, f" (Canvas {TODAY})-{fid}{ext}")
                     self.fplan[fid] = {"action": "download", "path": beside, "beside": str(op), "fallback": op, "rec": rec}
                 else:
                     self.fplan[fid] = {"action": "download", "path": op, "replace": True, "fallback": op, "rec": rec}
@@ -1921,7 +1952,7 @@ class Planner:
             dest = canon
             if (dest.exists() and dest != bad) or str(dest).lower() in claimed:
                 st, ext = os.path.splitext(name)
-                dest = dest.with_name(f"{st}-{fid}{ext}")
+                dest = self.fit(folder, st, f"-{fid}{ext}")
             claimed.add(str(dest).lower())
             self.fplan[fid] = {"action": "download", "path": dest, "web_page": bad}
         return self
@@ -1959,9 +1990,9 @@ class Planner:
                     continue
                 fm, body, n, duration = doc
                 folder = self.T / "Files" / self.note_folder(note) / "Transcripts"
-                path = folder / (clean_file_name(title) + ".md")
+                path = self.fit(folder, clean_file_name(title), ".md")
                 if str(path).lower() in claimed:
-                    path = folder / (clean_file_name(title) + f"-{mid}.md")
+                    path = self.fit(folder, clean_file_name(title), f"-{mid}.md")
                 claimed.add(str(path).lower())
                 self.tplan[key] = {"path": path, "fm": fm, "text": body, "words": n, "duration_text": fmt_duration(duration), "title": title, "note": note["title"]}
         return self
@@ -2388,9 +2419,9 @@ def plan_texts(unit, P):
             continue
         note = P.file_refs.get(fid)
         folder = src.parent / ("Slides text" if kind == "slides" else "Document text")
-        path = folder / (src.stem + ".md")
+        path = P.fit(folder, src.stem, ".md")
         if str(path).lower() in claimed:
-            path = folder / f"{src.stem}-{fid}.md"
+            path = P.fit(folder, src.stem, f"-{fid}.md")
         claimed.add(str(path).lower())
         try:
             fm, text, n_slides, n_words = file_text_doc(unit, fid, meta, src, kind)
@@ -3043,7 +3074,7 @@ def finalize(unit: Unit, phase="main"):
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists() and not p.get("replace"):
                 st, ext = os.path.splitext(dest.name)
-                dest = dest.with_name(f"{st}-{fid}{ext}")
+                dest = P.fit(dest.parent, st, f"-{fid}{ext}")
                 p["path"] = dest
             p["sha"] = file_sha(Path(src))
             meta = (b.get("files") or {}).get(fid) or {}
@@ -3748,11 +3779,11 @@ def apply_feedback(units, data):
             note = P.asg_note.get(a["id"])
             folder = T / "Files" / (Path(note["path"]).stem if note else clean_name(a["name"])) / "Feedback"
             stem = os.path.splitext(clean_file_name(meta.get("display_name") or f"file {fid}"))[0]
-            dest = folder / f"{stem} (annotated).pdf"
+            dest = P.fit(folder, stem, " (annotated).pdf")
             blob = base64.b64decode(r["pdf"])
             prev = entry.get("pdf")
             if dest.exists() and (not prev or (T / prev) != dest or (entry.get("pdf_sha") and file_sha(dest) != entry.get("pdf_sha"))):
-                dest = folder / f"{stem} (annotated {TODAY}).pdf"
+                dest = P.fit(folder, stem, f" (annotated {TODAY}).pdf")
             folder.mkdir(parents=True, exist_ok=True)
             entry["pdf"] = dest.relative_to(T).as_posix()
             entry["pdf_sha"] = hashlib.sha256(blob).hexdigest()[:16]
@@ -4477,6 +4508,8 @@ def plan_unit(unit: Unit, bundle):
     unit.bundle = bundle
     if unit.target is None:
         cname = clean_name(re.sub(r'^[A-Z]{2,5}\d{3,5}\S*\s*', '', bundle['course']['name']))
+        if ROOM is not None:
+            cname = short_name(cname, max(20, ROOM // 3))
         unit.target = unit.root / f"{unit.code} {cname}"
         unit.target.mkdir(parents=True, exist_ok=True)
         unit.mode = "full"
@@ -5699,14 +5732,14 @@ button { font: inherit; font-weight: 600; padding: 8px 18px; border-radius: 8px;
 <body>
 <main>
 <h1>Add the easel bookmark</h1>
-<p class="site">For __SITE__ in Google Chrome.</p>
+<p class="site">For __SITE__ in Chrome or Edge.</p>
 <ol>
-<li>Show the bookmarks bar: press <kbd>__BAR__</kbd>.</li>
+<li>Show the bookmarks bar, which Edge calls the favourites bar: press <kbd>__BAR__</kbd>.</li>
 <li>Drag this button to the bookmarks bar:<br><a class="drag" id="bookmark" href="__ADDRESS__">easel</a><p id="said" role="status"></p></li>
 <li>To update your notes, run <code>__RUN__</code> with your unit codes in a terminal. Then click the bookmark on any page of __SITE__.</li>
 </ol>
-<p class="note">When marked feedback is due, Chrome opens Canvas's document viewer. Click the bookmark once more on that page.</p>
-<p class="note">easel keeps no Canvas sign-in for bookmark runs. It reads Canvas through your own Chrome.</p>
+<p class="note">When marked feedback is due, the browser opens Canvas's document viewer. Click the bookmark once more on that page.</p>
+<p class="note">easel keeps no Canvas sign-in for bookmark runs. It reads Canvas through your own browser.</p>
 <details>
 <summary>Add it by hand</summary>
 <ol>
@@ -5781,14 +5814,14 @@ def cmd_bookmark(args):
     opened = ask and open_in_chrome(page)
     lines = [
         f"easel uses the bookmark from now on, for {ORIGIN}. easel keeps no Canvas sign-in for bookmark runs.",
-        "Add the bookmark to Chrome once:",
-        f"1. Show the bookmarks bar in Chrome: press {keys('Cmd+Shift+B', 'Ctrl+Shift+B')}.",
+        "Add the bookmark to Chrome or Edge once:",
+        f"1. Show the bookmarks bar, which Edge calls the favourites bar: press {keys('Cmd+Shift+B', 'Ctrl+Shift+B')}.",
         f"2. Drag the easel button to the bookmarks bar, from the page {'that opened' if opened else 'below'}: {page.as_uri()}",
         f"3. To update your notes, run {self_command('run')} with your unit codes, then click the bookmark on any Canvas page.",
         "When marked feedback is due, click the bookmark once more, on the document viewer page.",
     ]
     if not ask:
-        lines[0] = "BOOKMARK_ADD: " + lines[0] + " Ask the student to open the page below in Chrome and follow the steps."
+        lines[0] = "BOOKMARK_ADD: " + lines[0] + " Ask the student to open the page below in Chrome or Edge and follow the steps."
     if (chrome_profile() / "Default").is_dir():
         lines.append(f"easel's saved sign-in stays in {short_path(chrome_profile())}. To use it again, run {self_command('signin')}.")
     else:
@@ -5926,8 +5959,9 @@ class ChromeGone(Exception):
     pass
 
 
-def chrome_profile():
-    return STATE / "chrome"
+def chrome_profile(exe=None):
+    """easel's own profile. Chrome and Edge cannot read each other's sign-ins, so each has a folder."""
+    return STATE / ("edge" if is_edge(exe or find_chrome()) else "chrome")
 
 
 def say(text):
@@ -5978,26 +6012,40 @@ SANDBOX_ENV = ("CODEX_SANDBOX",)
 def sandboxed(why, read_nothing=True):
     """The line for an agent whose sandbox stops easel. The agent runs the command again outside the sandbox,
     after the student approves."""
-    return (f"SANDBOXED: {why} easel needs Chrome, the network and its folder {short_path(STATE)}. "
+    return (f"SANDBOXED: {why} easel needs its browser, the network and its folder {short_path(STATE)}. "
             + ("Nothing was read. " if read_nothing else "")
             + "Run the same command again outside the sandbox, with the user's approval.")
 
 
+def browser_places():
+    """Where this computer can hold Chrome, and where it can hold Edge."""
+    if sys.platform == "darwin":
+        apps = (Path("/Applications"), Path.home() / "Applications")
+        return ([base / f"{name}.app" / "Contents" / "MacOS" / name for base in apps] for name in ("Google Chrome", "Microsoft Edge"))
+    if os.name == "nt":
+        # A 32-bit Python sees C:\Program Files (x86) as PROGRAMFILES. ProgramW6432 names the 64-bit folder (5.1.0).
+        tops = [Path(os.environ[v]) for v in ("PROGRAMFILES", "ProgramW6432", "PROGRAMFILES(X86)", "LOCALAPPDATA") if os.environ.get(v)]
+        return [t / "Google" / "Chrome" / "Application" / "chrome.exe" for t in tops], [t / "Microsoft" / "Edge" / "Application" / "msedge.exe" for t in tops]
+    on_path = lambda *names: [Path(p) for p in map(shutil.which, names) if p]
+    return (on_path("google-chrome", "google-chrome-stable") + [Path("/opt/google/chrome/chrome")],
+            on_path("microsoft-edge", "microsoft-edge-stable") + [Path("/opt/microsoft/msedge/msedge")])
+
+
 def find_chrome():
-    """Google Chrome on this computer, or None. EASEL_CHROME names another Chrome program, for tests."""
+    """The browser that easel opens: Google Chrome, or Microsoft Edge without Chrome (Q64). Both have Chrome's engine.
+    None: this computer has neither. EASEL_CHROME names another program, for tests."""
     own = os.environ.get("EASEL_CHROME")
     if own:
         return Path(own) if Path(own).is_file() else None
-    places = []
-    if sys.platform == "darwin":
-        places = [base / "Google Chrome.app" / "Contents" / "MacOS" / "Google Chrome" for base in (Path("/Applications"), Path.home() / "Applications")]
-    elif os.name == "nt":
-        # A 32-bit Python sees C:\Program Files (x86) as PROGRAMFILES. ProgramW6432 names the 64-bit folder (5.1.0).
-        places = [Path(os.environ[v]) / "Google" / "Chrome" / "Application" / "chrome.exe"
-                  for v in ("PROGRAMFILES", "ProgramW6432", "PROGRAMFILES(X86)", "LOCALAPPDATA") if os.environ.get(v)]
-    else:
-        places = [Path(p) for p in (shutil.which("google-chrome"), shutil.which("google-chrome-stable")) if p] + [Path("/opt/google/chrome/chrome")]
+    chrome, edge = browser_places()
+    # A student who signed in with Edge stays there when Chrome comes later, and signs in no second time.
+    signed_in = lambda name: (STATE / name / "Default").is_dir()
+    places = edge + chrome if signed_in("edge") and not signed_in("chrome") else chrome + edge
     return next((p for p in places if p.is_file()), None)
+
+
+def is_edge(exe):
+    return bool(exe) and "edge" in Path(exe).name.lower()
 
 
 def chrome_version(exe: Path):
@@ -6018,15 +6066,15 @@ def chrome_version(exe: Path):
         return ""
 
 
-def user_agent(version, platform=None):
-    """The user agent of a visible Chrome of this version. A hidden Chrome names itself HeadlessChrome (Q18)."""
+def user_agent(version, platform=None, edge=False):
+    """The user agent of a visible Chrome or Edge of this version. A hidden Chrome names itself HeadlessChrome (Q18)."""
     major = version.split(".")[0] if version[:1].isdigit() else ""
     if not major:
         return None
     platform = platform or sys.platform
     system = ("Macintosh; Intel Mac OS X 10_15_7" if platform == "darwin" else
               "Windows NT 10.0; Win64; x64" if platform.startswith("win") else "X11; Linux x86_64")
-    return f"Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    return f"Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36" + (f" Edg/{major}.0.0.0" if edge else "")
 
 
 def linux_password_store():
@@ -6112,7 +6160,7 @@ class Chrome:
                 "--no-default-browser-check", "--disable-sync", "--restore-last-session", "--disk-cache-size=%d" % CHROME_CACHE]
         if not visible:
             args.append("--headless")
-            ua = user_agent(chrome_version(Path(exe)))
+            ua = user_agent(chrome_version(Path(exe)), edge=is_edge(exe))
             if ua:
                 args.append("--user-agent=" + ua)
         args += list(extra)
@@ -6443,11 +6491,11 @@ def make_profile(profile: Path):
 
 
 def chrome_or_stop():
-    """Google Chrome and its extra settings, or a stop with a line that says why."""
+    """Chrome or Edge and its extra settings, or a stop with a line that says why."""
     exe = find_chrome()
     if not exe:
-        say("CHROME_NEEDED: easel opens Canvas in Google Chrome, and this computer has no Google Chrome. "
-            "Install it from https://www.google.com/chrome/, then run easel again. Nothing was read.")
+        say("CHROME_NEEDED: easel opens Canvas in Google Chrome or Microsoft Edge, and this computer has neither. "
+            "Install Chrome from https://www.google.com/chrome/, then run easel again. Nothing was read.")
         sys.exit(2)
     extra = []
     if sys.platform.startswith("linux"):
@@ -6482,7 +6530,7 @@ def canvas_state(tab, seconds=60):
     or what went wrong. A sign-in that the university renews with no page for the student counts as "in" (Q8 t13)."""
     err = tab.go(ORIGIN + "/")
     if err and err != "net::ERR_ABORTED":
-        return f"Chrome could not open {ORIGIN} ({err})"
+        return f"The browser could not open {ORIGIN} ({err})"
     t0 = time.time()
     last, since = None, time.time()
     while time.time() - t0 < seconds:
@@ -6498,7 +6546,7 @@ def canvas_state(tab, seconds=60):
                 return "out"
             return f"Canvas answered HTTP {status}" if status else "Canvas did not answer"
         if w and w[0].startswith("chrome-error:"):
-            return f"Chrome could not open {ORIGIN}"
+            return f"The browser could not open {ORIGIN}"
         if w and w[1] == "complete" and time.time() - since > 8:
             return "out"
     return f"Canvas did not open within {seconds} s"
@@ -6517,7 +6565,7 @@ def no_signin_line():
 
 def signin_guide():
     """What the student reads before the sign-in window opens (5.1.0)."""
-    return (f"A Chrome window opens on Canvas at {host_of(ORIGIN)}. Sign in there with your university account. "
+    return (f"A browser window opens on Canvas at {host_of(ORIGIN)}. Sign in there with your university account. "
             "If the page offers another account, such as a school, work or government account, "
             "choose \"Use another account\" and type your university email. "
             "easel carries on by itself when Canvas opens.")
@@ -6525,10 +6573,10 @@ def signin_guide():
 
 # Microsoft's sign-in hosts. An AADSTS code on their page names a sign-in error.
 MS_LOGIN_HOSTS = ("login.microsoftonline.com", "login.microsoft.com", "login.live.com", "account.live.com")
-WRONG_ACCOUNT = ("The sign-in page shows a Microsoft error. Windows or Chrome often offers an account from another "
-                 "organisation, such as an old school or government account. In the Chrome window, choose \"Sign out\" "
+WRONG_ACCOUNT = ("The sign-in page shows a Microsoft error. Windows or the browser often offers an account from another "
+                 "organisation, such as an old school or government account. In that window, choose \"Sign out\" "
                  "or \"Use another account\", then sign in with your university email. "
-                 "If that does not work, close the window: easel then offers the bookmark, which uses your everyday Chrome.")
+                 "If that does not work, close the window: easel then offers the bookmark, which uses your everyday browser.")
 
 
 def sign_in_error(tab, w):
@@ -6553,7 +6601,7 @@ def signin_window(exe, profile, extra=(), minutes=SIGNIN_MINUTES):
     try:
         chrome = Chrome(exe, profile, visible=True, extra=extra)
     except OSError as e:
-        say(f"Chrome did not start ({e.__class__.__name__}: {e}). Nothing was read. " + no_signin_line())
+        say(f"The browser did not start ({e.__class__.__name__}: {e}). Nothing was read. " + no_signin_line())
         return False
     try:
         tab = Tab(chrome)
@@ -6574,19 +6622,19 @@ def signin_window(exe, profile, extra=(), minutes=SIGNIN_MINUTES):
                 tab.tidy()
                 write_text(STATE / "signin.json", json.dumps({"canvas": ORIGIN, "signed_in": datetime.now().astimezone().isoformat(timespec="seconds"),
                                                               "chrome": chrome_version(Path(exe))}, indent=1))
-                say(f"Signed in to Canvas. easel keeps this sign-in in its own Chrome profile, {short_path(profile)}.")
+                say(f"Signed in to Canvas. easel keeps this sign-in in its own browser profile, {short_path(profile)}.")
                 return True
             if w is None and not tab.is_open():
-                say("The Chrome window closed before the sign-in finished. Nothing was read. " + no_signin_line())
+                say("The sign-in window closed before the sign-in finished. Nothing was read. " + no_signin_line())
                 return False
         say(f"No sign-in after {minutes} minutes. The window closes now. Nothing was read. " + no_signin_line())
         return False
     except ChromeGone:
-        say("The Chrome window closed before the sign-in finished. Nothing was read. " + no_signin_line())
+        say("The sign-in window closed before the sign-in finished. Nothing was read. " + no_signin_line())
         return False
     except (TimeoutError, RuntimeError):
         # A Chrome that a school or work policy manages can refuse easel's control (5.1.0).
-        say("Chrome did not answer easel, so easel cannot use its own Chrome window on this computer. "
+        say("The browser did not answer easel, so easel cannot use its own window on this computer. "
             "A school or work setting on the computer can cause this. Nothing was read. " + no_signin_line())
         return False
     finally:
@@ -6741,7 +6789,7 @@ def offer_bookmark(args, root):
     Canvas in the student's everyday Chrome, so a school or work account on the computer does not reach the sign-in.
     Returns the run's exit code, or 3 when the student says no."""
     import types
-    typed = ask_line("Use the easel bookmark instead? It reads Canvas in your everyday Chrome, "
+    typed = ask_line("Use the easel bookmark instead? It reads Canvas in your everyday browser, "
                      "where you may already be signed in. [Y/n]: ")
     if typed is None or typed.lower().startswith("n"):
         return 3
@@ -6754,12 +6802,12 @@ def offer_bookmark(args, root):
 def run_in_chrome(args, ask, exe, extra, root, units):
     import signal
     import types
-    profile = chrome_profile()
+    profile = chrome_profile(exe)
     if not (profile / "Default").is_dir():
         if not ask:
             return signin_needed()
         make_profile(profile)
-        say("First run: easel signs in to Canvas once, in its own Chrome window, and keeps that sign-in for later runs. "
+        say("First run: easel signs in to Canvas once, in its own browser window, and keeps that sign-in for later runs. "
             "To keep no sign-in, close the window: easel then offers the bookmark.")
         if not signin_window(exe, profile, extra):
             return offer_bookmark(args, root)
@@ -6773,7 +6821,7 @@ def run_in_chrome(args, ask, exe, extra, root, units):
     box, helper, chrome, tab = {}, None, None, None
     code, why = 0, None
     try:
-        say("Opening Canvas in easel's own Chrome.")
+        say("Opening Canvas in easel's own browser.")
         chrome, tab, state = open_canvas(exe, profile, extra, downloads)
         if state == "out":
             tab.tidy()
@@ -6862,8 +6910,8 @@ def watch_bookmark(run, box, helper, stop, ask, save_asks):
         say(student if ask else "BOOKMARK_CLICK: " + agent)
 
     limit, mins = BOOKMARK_MINUTES * 60, f"{BOOKMARK_MINUTES} minutes"
-    tell(f"Click the easel bookmark on any Canvas page in Chrome. easel waits up to {mins}.",
-         f"ask the student to click the easel bookmark on any Canvas page in Chrome. easel waits up to {mins} for the click.")
+    tell(f"Click the easel bookmark on any Canvas page. easel waits up to {mins}.",
+         f"ask the student to click the easel bookmark on any Canvas page. easel waits up to {mins} for the click.")
     since = time.time()
     read, written = set(), set()
     connected = login = viewer = False
@@ -6877,8 +6925,8 @@ def watch_bookmark(run, box, helper, stop, ask, save_asks):
         if st.get("state") == "login" and not login:
             # The browser script found no Canvas sign-in. The helper waits for the next click.
             login, connected, since = True, False, time.time()
-            tell("Canvas says this Chrome is not signed in. Sign in to Canvas in Chrome, then click the bookmark again.",
-                 "Canvas says the student's Chrome is not signed in. Ask the student to sign in to Canvas, then click the easel bookmark again.")
+            tell("Canvas says this browser is not signed in. Sign in to Canvas there, then click the bookmark again.",
+                 "Canvas says the student's browser is not signed in. Ask the student to sign in to Canvas, then click the easel bookmark again.")
         if not connected and time.time() - since > limit:
             return f"nobody clicked the easel bookmark within {mins}"
         if connected and not srv.all_done.is_set() and time.time() - srv.last > BOOKMARK_SILENT:
@@ -6888,10 +6936,10 @@ def watch_bookmark(run, box, helper, stop, ask, save_asks):
             viewer, since = True, time.time()
             k = st.get("viewer") or 0
             docs = f"{k} marked document{'s' if k != 1 else ''}"
-            tell(f"Chrome now shows Canvas's document viewer. Click the easel bookmark there once more, to collect the feedback on {docs}.",
-                 f"ask the student to click the easel bookmark once more, on the document viewer page that Chrome now shows ({docs}).")
+            tell(f"The browser now shows Canvas's document viewer. Click the easel bookmark there once more, to collect the feedback on {docs}.",
+                 f"ask the student to click the easel bookmark once more, on the document viewer page that the browser now shows ({docs}).")
             if save_asks:
-                say("If Chrome asks where to save a file, click Save." if ask else "If Chrome asks where to save a file, the student clicks Save.")
+                say("If the browser asks where to save a file, click Save." if ask else "If the browser asks where to save a file, the student clicks Save.")
         if viewer and not stop.is_set() and not st.get("feedback_done") and time.time() - since > limit:
             # The notes are written. The summary says that the feedback did not arrive; the next run asks for it again.
             stop.set()
@@ -7111,7 +7159,7 @@ def cmd_signin(args):
         say(BUSY)
         return 2
     try:
-        profile = chrome_profile()
+        profile = chrome_profile(exe)
         make_profile(profile)
         end_stray_chrome(profile)
         # An agent's command stops after 10 minutes, so the window closes a minute before that.
@@ -7120,7 +7168,7 @@ def cmd_signin(args):
         cfg = load_config()
         if cfg.pop("bookmark", None):
             save_config(cfg)
-            say("easel uses this saved sign-in from now on. You can remove the easel bookmark from Chrome.")
+            say("easel uses this saved sign-in from now on. You can remove the easel bookmark from your browser.")
         return 0
     except KeyboardInterrupt:
         say(cancel_line("Cancelled. Nothing was read."))
@@ -7133,8 +7181,8 @@ def usage():
     return "\n".join([
         "easel copies your Canvas units into Markdown notes.",
         f"  {run_example():<32} update the notes for these units",
-        f"  {self_command('signin'):<32} sign in to Canvas again, in easel's own Chrome window",
-        f"  {self_command('bookmark'):<32} use a bookmark in your own Chrome, with no saved sign-in",
+        f"  {self_command('signin'):<32} sign in to Canvas again, in easel's own window",
+        f"  {self_command('bookmark'):<32} use a bookmark in your own browser, with no saved sign-in",
         f"  {self_command('update'):<32} install the newest easel now",
         "Add --full to read everything on Canvas again, or --media to download video and audio too.",
     ])

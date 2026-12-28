@@ -282,6 +282,37 @@ LOGIN = b"<!DOCTYPE html><html><head><title>Log in to Canvas</title></head><body
 TOOL = b'<!DOCTYPE html><html><body><form action="https://mediahub.example.edu/lti/launch" method="post"><input type="hidden" name="id_token" value="x"></form></body></html>'
 
 
+class Viewer(BaseHTTPRequestHandler):
+    """A made-up document viewer: /doc/<name> opens a marked document. Chrome sends each name that ends in .localhost here."""
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, body, ctype="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        part = urllib.parse.urlsplit(self.path).path.split("/")
+        if part[1] == "doc":
+            page = f"<!doctype html><title>x</title><script>setTimeout(() => {{ window.DocViewer = {{accessToken: '{part[2]}', documentId: '{part[2]}'}}; }}, 200)</script>"
+            return self.answer(page.encode(), "text/html")
+        if part[-1] == "annotations":
+            return self.answer(json.dumps({"data": [{"id": "1", "type": "point", "contents": "on " + part[3]}]}).encode())
+        if part[-1] == "is_ready":
+            return self.answer(b'{"ready": true}')
+        if part[1] == "pdf":
+            return self.answer(b"%PDF " + part[2].encode(), "application/pdf")
+        self.send_error(404)
+
+    def do_POST(self):
+        link = self.path.endswith("single-use-download-link")
+        self.answer(json.dumps({"singleUseDownloadUrl": "/pdf/" + self.path.split("/")[3]} if link else {"mergedDocumentId": "m"}).encode())
+
+
 class FakeCanvas:
     """The site, on 127.0.0.1 and a free port. The test changes what it answers:
 
