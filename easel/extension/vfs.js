@@ -65,6 +65,24 @@ export class Folder {
     FS.mkdirTree(mount);
   }
 
+  /**
+   * Windows stops at 259 characters for a whole path, and the browser adds 7 (`.crswap`) while it writes. No page learns
+   * where the student's folder is. So easel measures the longest name that can be written right in the folder: every path
+   * below the folder has the same room. null: this system has no such limit (Q63).
+   */
+  async room() {
+    if (!/^Windows$/.test(navigator.userAgentData?.platform || '')) return null;
+    const MARK = 'easel measures how long a name can be ';
+    for await (const n of this.handle.keys()) if (n.startsWith(MARK)) await this.handle.removeEntry(n).catch(() => {});     // the browser closed during an earlier measurement
+    const fits = async (n) => {
+      const name = MARK.padEnd(n, '-');
+      try { await (await (await this.handle.getFileHandle(name, {create: true})).createWritable()).close(); return true; } catch { return false; } finally { await this.handle.removeEntry(name).catch(() => {}); }
+    };
+    let low = MARK.length, high = 249;              // one name alone stops at 255, so at 248 with the browser's ending
+    while (high - low > 1) { const n = (low + high) >> 1; if (await fits(n)) low = n; else high = n; }
+    return low;
+  }
+
   async dir(path, create) {
     let d = this.handle;
     for (const part of path.split('/').filter(Boolean)) d = await d.getDirectoryHandle(part, {create});
@@ -90,7 +108,16 @@ export class Folder {
   }
 
   async load(k, p) {
-    const f = await k.getFile();
+    let f;
+    try { f = await k.getFile(); } catch (e) {
+      // The command writes paths of any length, and the browser on Windows cannot open the longest ones. easel.py gets
+      // an empty stand-in: it sees that the file is there and leaves it alone. A note that cannot be read stops the update.
+      if (!/\/Files\//.test(p)) throw e;
+      const blob = new Blob([]);
+      putBlob(this.FS, this.mount + '/' + p, blob);
+      this.known.set(p, {blob, size: 0, time: 0, shut: true});
+      return;
+    }
     // Text is read now, so that a note the student saves during the update cannot stop it. Slides and PDFs wait.
     const blob = /\.(md|json|txt)$/i.test(p) && f.size < 20e6 ? new Blob([await f.arrayBuffer()]) : f;
     putBlob(this.FS, this.mount + '/' + p, blob, f.lastModified);
@@ -109,8 +136,10 @@ export class Folder {
           continue;
         }
         seen.add(p);
-        const f = await k.getFile(), old = this.known.get(p);
-        if (!old || old.size !== f.size || old.time !== f.lastModified) await this.load(k, p);
+        const old = this.known.get(p);
+        if (old && old.shut) continue;
+        const f = await k.getFile().catch(() => null);
+        if (!f || !old || old.size !== f.size || old.time !== f.lastModified) await this.load(k, p);
       }
     };
     let h; try { h = await this.dir(top); } catch { return; }
@@ -135,10 +164,16 @@ export class Folder {
     return {files, dirs};
   }
 
-  async put(p, blob) {
-    const cut = p.lastIndexOf('/'), d = await this.dir(p.slice(0, Math.max(cut, 0)), true);
-    const h = await d.getFileHandle(p.slice(cut + 1), {create: true}), w = await h.createWritable();
-    try { await w.write(blob); await w.close(); } catch (e) { await w.abort().catch(() => {}); throw e; }
+  /** `fresh`: no file had this name, so the empty one that a failed write leaves is easel's own. */
+  async put(p, blob, fresh = false) {
+    const cut = p.lastIndexOf('/'), d = await this.dir(p.slice(0, Math.max(cut, 0)), true), name = p.slice(cut + 1);
+    const h = await d.getFileHandle(name, {create: true});
+    let w = null;
+    try { w = await h.createWritable(); await w.write(blob); await w.close(); } catch (e) {
+      if (w) await w.abort().catch(() => {});
+      if (fresh) await h.getFile().then(f => f.size ? null : d.removeEntry(name)).catch(() => {});
+      throw e;
+    }
     return h.getFile();
   }
   async file(p) {
@@ -175,7 +210,7 @@ export class Folder {
         let x; try { x = JSON.parse(line); } catch { continue; }
         for (const y of [x.note, x.files, x.texts, x.transcripts, x.feedback && {path: x.feedback.entry.pdf}]) if (y && y.path) names.add(top + '/' + y.path);
       }
-      for (const [p, k] of [...this.known]) if ((names.has(p) && !k.size) || (p.endsWith('.crswap') && names.has(p.slice(0, -7)))) {
+      for (const [p, k] of [...this.known]) if ((names.has(p) && !k.size && !k.shut) || (p.endsWith('.crswap') && names.has(p.slice(0, -7)))) {
         await this.remove(p).catch(() => {});
         this.known.delete(p); this.FS.unlink(this.mount + '/' + p);
       }
@@ -202,7 +237,8 @@ export class Folder {
       try {
         const now = own ? null : await this.file(p);
         if (now && (!k || now.size !== k.size || now.lastModified !== k.time)) { out.clash.push(p); return; }     // the student saved it a moment ago
-        const f = await this.put(p, blob);
+        if (k && k.shut) throw new Error('its whole path is too long for this browser');
+        const f = await this.put(p, blob, !own && !now);
         const held = f.size < 20e6 ? blob : f;          // a large file is read from the folder from now on
         this.known.set(p, {blob: held, size: f.size, time: f.lastModified});
         putBlob(this.FS, this.mount + '/' + p, held, f.lastModified);

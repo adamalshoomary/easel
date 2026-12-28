@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -25,6 +26,26 @@ PYODIDE = Path(os.environ.get("EASEL_PYODIDE") or lab.HERE / "browser" / "node_m
 WEEK1, WEEK2 = "3 Weeks/Week 01 - Getting started.md", "3 Weeks/Week 02 - Taking notes.md"
 PAGE1 = f"/api/v1/courses/{fake_canvas.CID}/pages/01-|-welcome-to-eas101"
 HISTORY = ("INDEX.md",)          # it holds one line for each run
+LONG = ("Group 12 final submission for the collaborative project with all appendices, the signed cover sheet and the "
+        "statement of who wrote which part of the report")
+HOSTS = ["http://127.0.0.1/*", "http://canvadocs.localhost/*", "https://*.instructure.com/*"]
+WINDOWS = """
+{ // Test copy only. Windows stops at 259 characters for a whole path, and this notes folder has a path of `deep`.
+  Object.defineProperty(navigator, 'userAgentData', {value: {platform: 'Windows'}});
+  const deep = %d, root = navigator.storage.getDirectory().then(r => r.getDirectoryHandle('Uni notes', {create: true}));
+  const limit = (name, more) => { const f = FileSystemFileHandle.prototype[name]; FileSystemFileHandle.prototype[name] = async function (...a) {
+    const at = await (await root).resolve(this);
+    if (at && deep + 1 + at.join('/').length + more > 259) throw new DOMException('A requested file or directory could not be found at the time an operation was processed.', 'NotFoundError');
+    return f.apply(this, a); }; };
+  limit('createWritable', 7); limit('getFile', 0);
+}
+"""
+REFUSE = """
+{ // Test copy only. The disk refuses the student's file and its marked-up copy.
+  const f = FileSystemFileHandle.prototype.createWritable;
+  FileSystemFileHandle.prototype.createWritable = async function (...a) { if (/^Group 12.*[.]pdf$/.test(this.name)) throw new DOMException('refused', 'NotFoundError'); return f.apply(this, a); };
+}
+"""
 
 
 class StorePackage(unittest.TestCase):
@@ -71,11 +92,11 @@ class Extension(unittest.TestCase):
             self.lab.c.close()
             self.lab = None
 
-    def begin(self, **kw):
-        ext = self.top / "extension"
+    def begin(self, name="extension", **kw):
+        ext = self.top / name
         if not ext.exists():
             lab.build(ext, PYODIDE, **kw)
-        self.lab = lab.Lab(ext, self.top / "chrome")
+        self.lab = lab.Lab(ext, self.top / ("chrome-" + name))
         return self.lab
 
     # ---- the page
@@ -238,6 +259,90 @@ class Extension(unittest.TestCase):
         self.page = p = L.page()
         self.assertTrue(L.go(p)["ok"])
         self.assertSame(want[0], dict(self.notes(), **{"INDEX.md": want[0]["INDEX.md"]}))
+
+    # ---- Windows
+    def long_names(self):
+        """A course with a long name on a slide deck, on the student's file and on its marked-up PDF."""
+        files = {fid: (LONG + easel.os.path.splitext(fake_canvas.FILES[fid][0])[1],) + fake_canvas.FILES[fid][1:] for fid in ("70002", "71001")}
+        p = mock.patch.dict(fake_canvas.FILES, files)
+        p.start()
+        self.addCleanup(p.stop)
+        self.site.close()
+        self.site = fake_canvas.FakeCanvas()
+        self.addCleanup(self.site.close)
+        viewer = fake_canvas.QuickHTTPServer(("127.0.0.1", 0), fake_canvas.Viewer)
+        threading.Thread(target=viewer.serve_forever, daemon=True).start()
+        self.addCleanup(viewer.server_close)
+        self.addCleanup(viewer.shutdown)
+        self.site.data["/api/v1/canvadoc_session"] = (302, b"", "text/html", [("Location", f"http://canvadocs.localhost:{viewer.server_port}/doc/marked")])
+
+        def mark(x):
+            if isinstance(x, dict):
+                if x.get("id") == 71001:
+                    x["preview_url"] = "/api/v1/canvadoc_session?blob=made-up"
+                x = list(x.values())
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    mark(y)
+        mark(list(self.site.data.values()))
+
+    def copied(self, L, p):
+        """The notes folder on this computer's disk, with every link checked."""
+        files = L.pull(p, "Uni notes")
+        top = Path(tempfile.mkdtemp(dir=str(self.top)))
+        for k, v in files.items():
+            f = top / k
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(v)
+        ok, bad, broken, leftovers, orphans = easel.check_links(top / lab.UNIT)
+        self.assertEqual((bad, leftovers), (0, []), broken)
+        self.assertEqual([k for k, v in files.items() if not v], [], "no empty file")
+        self.assertEqual([k for k in files if "easel measures" in k], [])
+        return files
+
+    def test_long_paths_on_windows(self):
+        """Q63: three files of one unit did not save on a Windows PC, because their paths were too long."""
+        self.long_names()
+        L = self.begin("plain", host_permissions=HOSTS)
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        r = L.go(p)
+        self.assertTrue(r["ok"], r)
+        full, home = self.copied(L, p), L.pull(p, "easel")
+        self.assertGreater(max(map(easel.units16, full)), 212)
+        self.end()
+
+        L = self.begin("windows", extra=WINDOWS % 39, host_permissions=HOSTS)
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        for turn in ("first copy", "repeat"):
+            r = L.go(p)
+            self.assertTrue(r["ok"], (turn, r))
+            got = self.copied(L, p)
+            self.assertEqual([k for k in got if 39 + 1 + easel.units16(k) + len(".crswap") > 259], [], turn)
+            self.assertEqual(len(got), len(full), turn)
+        self.assertEqual(len([k for k in got if "(annotated)" in k]), 1)
+
+        # The folder that the command filled, with paths that this browser cannot open. Nothing is lost or copied twice.
+        L.push(p, "Uni notes", full)
+        L.push(p, "easel", home)
+        r = L.go(p)
+        self.assertTrue(r["ok"], r)
+        after = self.copied(L, p)
+        self.assertEqual(sorted(after), sorted(full))
+        self.assertEqual([k for k in full if "/Files/" in k and after[k] != full[k]], [])
+
+    def test_a_file_that_cannot_be_saved(self):
+        """Q63: the page names each file that did not save, a marked-up PDF too, and leaves no empty file behind."""
+        self.long_names()
+        L = self.begin(extra=REFUSE, host_permissions=HOSTS)
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        r = L.go(p)
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(r["problems"]), 2, r["problems"])
+        self.assertEqual(sum("(annotated)" in x for x in r["problems"]), 1, r["problems"])
+        self.assertEqual([k for k in L.pull(p, "Uni notes") if k.endswith(".pdf") and LONG[:40] in k], [])
 
 
 if __name__ == "__main__":

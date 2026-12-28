@@ -307,6 +307,7 @@ const WHY = {
   folder: [`${BROWSER} needs your OK`, `Click the button, then choose "Allow on every visit". ${BROWSER} does not ask again after that.`],
   signin: ['Sign in to Canvas', 'Canvas has signed you out. Your notes stay as they are.'],
   network: ['Canvas did not answer', 'Check the internet connection, then try again. Your notes stay as they are.'],
+  deep: ['That folder sits too deep', 'Windows cannot save files with such a long path. Choose a folder nearer the top, such as a new one inside Documents.'],
 };
 /** Take in the end of an update. `good` keeps the last one that worked, so that a failure hides nothing. */
 function finished(last) {

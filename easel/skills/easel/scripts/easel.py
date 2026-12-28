@@ -182,6 +182,27 @@ def short_name(title, limit=70):
     return cut.rstrip(" ,-–(") or head
 
 
+# The longest path below the notes folder that easel can write, in the units that Windows counts. None: any length.
+# The command writes any length. A browser on Windows gets 259 for a whole path, so the Chrome extension measures what
+# is left for easel and sets this (Q63).
+ROOM = None
+
+
+def units16(s):
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def fit(root: Path, folder: Path, stem, tail):
+    """folder / (stem + tail). When that is longer than ROOM, the stem loses its end. Links keep the full name as their text."""
+    if ROOM is not None:
+        left = max(8, ROOM - units16(folder.relative_to(root).as_posix() + "/" + tail))
+        if units16(stem) > left:
+            while units16(stem) > left:
+                stem = stem[:-1]
+            stem = stem.rstrip(" ,-–(._~") or stem
+    return folder / (stem + tail)
+
+
 def norm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
@@ -1077,6 +1098,16 @@ class Planner:
         self.quiz_items = {}
         self.pages = []
 
+    def fit(self, folder, stem, tail):
+        return fit(self.u.root, folder, stem, tail)
+
+    def stem(self, title):
+        """The file name of a note, without its ending. A short ROOM leaves 40 characters for each file in the note's own folder."""
+        if ROOM is None:
+            return short_name(title)
+        used = units16(self.T.relative_to(self.u.root).as_posix() + "/Files//Your submission/")
+        return short_name(title, max(20, min(70, ROOM - used - 40)))
+
     # ---- existing notes on disk
     def existing_notes(self):
         ex = []
@@ -1758,8 +1789,8 @@ class Planner:
             if p is None and self.T:
                 p = note["from"] = match(note)
             note["existing"] = p is not None
-            stem = short_name(note.get("file_name") or clean_name(note["title"]))
-            canon = self.T / note["dir"] / f"{stem}.md"
+            stem = self.stem(note.get("file_name") or clean_name(note["title"]))
+            canon = self.fit(self.T / note["dir"], stem, ".md")
             # Q35: a week note in a file named for a different week moves to its own name.
             heal = p is not None and other_week(note, p)
             if p is None or heal:
@@ -1767,7 +1798,7 @@ class Planner:
                 while str(canon).lower() in taken or str(canon).lower() in user_paths or \
                         (canon.exists() and (heal or (str(canon) in self.ex_by_path and self.ex_by_path[str(canon)]["used"]))):
                     extra = f" ({note['asg_id']})" if note["kind"] == "assessment" and k == 2 else f" ({k})"
-                    canon = self.T / note["dir"] / f"{stem}{extra}.md"
+                    canon = self.fit(self.T / note["dir"], stem, f"{extra}.md")
                     k += 1
                 if not heal and canon.exists() and str(canon) in self.ex_by_path and self.ex_by_path[str(canon)]["ours"]:
                     self.ex_by_path[str(canon)]["used"] = True
@@ -1802,8 +1833,8 @@ class Planner:
                 if note["kind"] != "week":
                     continue
                 path = Path(note["path"])
-                stem = short_name(clean_name(note["title"]))
-                canon = path.with_name(f"{stem}.md")
+                stem = self.stem(clean_name(note["title"]))
+                canon = self.fit(path.parent, stem, ".md")
                 if not re.fullmatch(re.escape(stem) + r" \(\d+\)", path.stem):
                     continue
                 leaving = {str(n["rename_from"]).lower() for n in self.notes if n.get("rename_from")}
@@ -1871,7 +1902,7 @@ class Planner:
                 self.fplan[fid] = {"action": "media", "size": meta.get("size") or 0}
                 continue
             name, size = clean_file_name(meta["display_name"]), meta.get("size")
-            canon = folder / name
+            canon = self.fit(folder, *os.path.splitext(name))
             op, rec = old_paths.get(fid), old_recs.get(fid) or {}
             # Before 5.0.0 easel saved Canvas's web page in place of a locked file. Such a copy is removed (owner,
             # 2026-10-19), unless the student changed it since easel wrote it. A note left as it was keeps its link.
@@ -1904,9 +1935,9 @@ class Planner:
                     edited = True
                 if edited:
                     st, ext = os.path.splitext(op.name)
-                    beside = op.with_name(f"{st} (Canvas {TODAY}){ext}")
+                    beside = self.fit(op.parent, st, f" (Canvas {TODAY}){ext}")
                     if beside.exists():
-                        beside = op.with_name(f"{st} (Canvas {TODAY})-{fid}{ext}")
+                        beside = self.fit(op.parent, st, f" (Canvas {TODAY})-{fid}{ext}")
                     self.fplan[fid] = {"action": "download", "path": beside, "beside": str(op), "fallback": op, "rec": rec}
                 else:
                     self.fplan[fid] = {"action": "download", "path": op, "replace": True, "fallback": op, "rec": rec}
@@ -1921,7 +1952,7 @@ class Planner:
             dest = canon
             if (dest.exists() and dest != bad) or str(dest).lower() in claimed:
                 st, ext = os.path.splitext(name)
-                dest = dest.with_name(f"{st}-{fid}{ext}")
+                dest = self.fit(folder, st, f"-{fid}{ext}")
             claimed.add(str(dest).lower())
             self.fplan[fid] = {"action": "download", "path": dest, "web_page": bad}
         return self
@@ -1959,9 +1990,9 @@ class Planner:
                     continue
                 fm, body, n, duration = doc
                 folder = self.T / "Files" / self.note_folder(note) / "Transcripts"
-                path = folder / (clean_file_name(title) + ".md")
+                path = self.fit(folder, clean_file_name(title), ".md")
                 if str(path).lower() in claimed:
-                    path = folder / (clean_file_name(title) + f"-{mid}.md")
+                    path = self.fit(folder, clean_file_name(title), f"-{mid}.md")
                 claimed.add(str(path).lower())
                 self.tplan[key] = {"path": path, "fm": fm, "text": body, "words": n, "duration_text": fmt_duration(duration), "title": title, "note": note["title"]}
         return self
@@ -2388,9 +2419,9 @@ def plan_texts(unit, P):
             continue
         note = P.file_refs.get(fid)
         folder = src.parent / ("Slides text" if kind == "slides" else "Document text")
-        path = folder / (src.stem + ".md")
+        path = P.fit(folder, src.stem, ".md")
         if str(path).lower() in claimed:
-            path = folder / f"{src.stem}-{fid}.md"
+            path = P.fit(folder, src.stem, f"-{fid}.md")
         claimed.add(str(path).lower())
         try:
             fm, text, n_slides, n_words = file_text_doc(unit, fid, meta, src, kind)
@@ -3043,7 +3074,7 @@ def finalize(unit: Unit, phase="main"):
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists() and not p.get("replace"):
                 st, ext = os.path.splitext(dest.name)
-                dest = dest.with_name(f"{st}-{fid}{ext}")
+                dest = P.fit(dest.parent, st, f"-{fid}{ext}")
                 p["path"] = dest
             p["sha"] = file_sha(Path(src))
             meta = (b.get("files") or {}).get(fid) or {}
@@ -3748,11 +3779,11 @@ def apply_feedback(units, data):
             note = P.asg_note.get(a["id"])
             folder = T / "Files" / (Path(note["path"]).stem if note else clean_name(a["name"])) / "Feedback"
             stem = os.path.splitext(clean_file_name(meta.get("display_name") or f"file {fid}"))[0]
-            dest = folder / f"{stem} (annotated).pdf"
+            dest = P.fit(folder, stem, " (annotated).pdf")
             blob = base64.b64decode(r["pdf"])
             prev = entry.get("pdf")
             if dest.exists() and (not prev or (T / prev) != dest or (entry.get("pdf_sha") and file_sha(dest) != entry.get("pdf_sha"))):
-                dest = folder / f"{stem} (annotated {TODAY}).pdf"
+                dest = P.fit(folder, stem, f" (annotated {TODAY}).pdf")
             folder.mkdir(parents=True, exist_ok=True)
             entry["pdf"] = dest.relative_to(T).as_posix()
             entry["pdf_sha"] = hashlib.sha256(blob).hexdigest()[:16]
@@ -4477,6 +4508,8 @@ def plan_unit(unit: Unit, bundle):
     unit.bundle = bundle
     if unit.target is None:
         cname = clean_name(re.sub(r'^[A-Z]{2,5}\d{3,5}\S*\s*', '', bundle['course']['name']))
+        if ROOM is not None:
+            cname = short_name(cname, max(20, ROOM // 3))
         unit.target = unit.root / f"{unit.code} {cname}"
         unit.target.mkdir(parents=True, exist_ok=True)
         unit.mode = "full"

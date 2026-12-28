@@ -25,7 +25,7 @@ STOPPER = """
 """
 
 
-def build(ext, pyodide, stopper=False, **manifest):
+def build(ext, pyodide, stopper=False, extra="", **manifest):
     """A test copy. Its manifest gives access to 127.0.0.1 from the start, because a script cannot click Chrome's own window."""
     build_extension.build(Path(ext), Path(pyodide))
     m = json.loads((ext / "manifest.json").read_text(encoding="utf-8"))
@@ -33,9 +33,8 @@ def build(ext, pyodide, stopper=False, **manifest):
     m.update(manifest)
     m = {k: v for k, v in m.items() if v is not None}
     (ext / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
-    if stopper:
-        w = ext / "worker.js"
-        w.write_text(w.read_text(encoding="utf-8") + STOPPER, encoding="utf-8")
+    w = ext / "worker.js"
+    w.write_text(w.read_text(encoding="utf-8") + (STOPPER if stopper else "") + extra, encoding="utf-8")
     return ext
 
 

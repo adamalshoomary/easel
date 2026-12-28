@@ -108,20 +108,26 @@ async function run(options) {
     tell(null, {stage: 'read'});
     const {docs} = await read(settings.canvas, cfg, w, tell);
     times.read = secs();
-    const problems = [];
-    for (const [c, u] of Object.entries(now.units)) if (u.flush) for (const k of ['clash', 'failed']) for (const p of u.flush[k]) problems.push(`${c}: ${k === 'clash' ? 'you saved this file during the update, so easel left it' : 'not written'}: ${p}`);
     if (docs.length) {
       tell(null, {stage: 'feedback', docs: docs.length});
       const results = [];
       for (const d of docs) { results.push(await marked(d, id)); tell(null, {read: results.length}); }
-      await w.call('feedback', {data: {easel: 'feedback', run: id, results}});
+      // The marked feedback writes each unit once more, with what the first time left. So the last word on a unit is here.
+      const late = await w.call('feedback', {data: {easel: 'feedback', run: id, results}});
+      for (const [c, f] of Object.entries(late)) if (f && now.units[c]) now.units[c].flush = f;
       times.feedback = secs();
+    }
+    const problems = [];
+    for (const [c, u] of Object.entries(now.units)) if (u.flush) for (const k of ['clash', 'failed']) for (const p of u.flush[k]) {
+      const [path, ...why] = p.split(': '), file = path.split('/').pop();
+      problems.push(k === 'clash' ? `${c}: you saved ${file} during the update, so easel left it` : `${c}: ${file} did not save (${why.join(': ')})`);
     }
     const r = await w.call('finish', {});
     await end({ok: r.units.every(u => u.ok) && !problems.length, scale: /SCALE_NEEDED/.test(r.text), text: r.text, units: r.units, logs: r.logs, problems, times, marks: r.marks,
       flush: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.flush && {...u.flush}]))});
   } catch (e) {
-    await end({ok: false, why: 'error', error: String(e && e.message || e)});
+    const error = String(e && e.message || e);
+    await end({ok: false, why: error === 'FOLDER_TOO_DEEP' ? 'deep' : 'error', error});
   }
 }
 

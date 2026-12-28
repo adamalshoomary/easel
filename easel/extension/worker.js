@@ -35,12 +35,14 @@ const api = {
     const managed = new Set(['1 Course Info', '2 Assessments', '3 Weeks', 'Files', 'node_modules']);
     await notes.scan((name) => codes.some(c => name.toUpperCase().startsWith(c)), 5, (n) => managed.has(n));
     await notes.tidy();
+    const room = await notes.room();
+    if (room !== null && room < 120) throw new Error('FOLDER_TOO_DEEP');
     marks.folder = Math.round(performance.now() - t0);
     FS.mkdirTree('/kit/scripts');
     for (const f of ['easel.py', 'glue.py']) FS.writeFile('/kit/scripts/' + f, await (await fetch(f)).text());
     py.runPython("import sys; sys.path.insert(0, '/kit/scripts'); import glue");
     g = py.globals.get('glue') || py.pyimport('glue');
-    const cfg = JSON.parse(g.begin(JSON.stringify({run, canvas, units, full, media, zones: zones()})));
+    const cfg = JSON.parse(g.begin(JSON.stringify({run, canvas, units, full, media, room, zones: zones()})));
     marks.ready = Math.round(performance.now() - t0);
     return {cfg, marks};
   },

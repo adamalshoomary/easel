@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "easel: Canvas to Markdown notes",
   "short_name": "easel",
-  "version": "0.1",
+  "version": "0.2",
   "description": "Copies your Canvas units into tidy Markdown notes on your computer: weeks, briefs, rubrics, marks and feedback.",
   "minimum_chrome_version": "122",
   "action": {

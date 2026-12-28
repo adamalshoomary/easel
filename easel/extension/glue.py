@@ -75,6 +75,7 @@ def begin(cfg):
     global S
     cfg = json.loads(cfg)
     ZONES.update({z["offset"]: z["zone"] for z in cfg["zones"]})
+    easel.ROOM = cfg.get("room")
     easel.NOW = local_time(datetime.now(timezone.utc))
     easel.TODAY = easel.NOW.strftime("%Y-%m-%d")
     units = []
