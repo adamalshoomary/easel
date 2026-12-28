@@ -2,10 +2,11 @@
 """Build the Chrome extension folder.
 
     (cd easel/tests/browser && npm install)
-    python3 easel/tools/build_extension.py OUT_DIR [--pyodide DIR]
+    python3 easel/tools/build_extension.py OUT_DIR [--pyodide DIR] [--zip FILE]
 
 DIR is the `pyodide` package from npm. The first line puts it in easel/tests/browser/node_modules. The build copies easel.py unchanged and wraps scrape.js and
 viewer.js in a function, because an extension page has no Canvas address, cookies or window of its own.
+FILE is the package for Google's store.
 Standard library only.
 """
 import argparse
@@ -14,6 +15,7 @@ import json
 import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -54,10 +56,20 @@ def build(out, pyodide):
     (out / "scales.json").write_text(json.dumps(easel.SCALES), encoding="utf-8")       # the examples that the command offers
 
 
+def pack(folder, out):
+    """The store refuses a package whose manifest is inside a folder, so the files go in at the top."""
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(p for p in folder.rglob("*") if p.is_file()):
+            z.write(f, f.relative_to(folder).as_posix())
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--pyodide", type=Path, default=HERE / "tests" / "browser" / "node_modules" / "pyodide")
+    ap.add_argument("--zip", type=Path)
     a = ap.parse_args()
     build(a.out, a.pyodide)
+    if a.zip:
+        pack(a.out, a.zip)
     print(f"{a.out}: {sum(f.stat().st_size for f in a.out.rglob('*') if f.is_file()) / 1e6:.1f} MB")

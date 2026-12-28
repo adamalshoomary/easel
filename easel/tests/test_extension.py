@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +25,26 @@ PYODIDE = Path(os.environ.get("EASEL_PYODIDE") or lab.HERE / "browser" / "node_m
 WEEK1, WEEK2 = "3 Weeks/Week 01 - Getting started.md", "3 Weeks/Week 02 - Taking notes.md"
 PAGE1 = f"/api/v1/courses/{fake_canvas.CID}/pages/01-|-welcome-to-eas101"
 HISTORY = ("INDEX.md",)          # it holds one line for each run
+
+
+class StorePackage(unittest.TestCase):
+    def test_the_package_for_the_store(self):
+        """Google wants the manifest at the top, and a reason for each site that easel may ask for."""
+        if not (PYODIDE / "pyodide.mjs").exists():
+            self.skipTest("pyodide is not in easel/tests/browser: run npm install there")
+        top = Path(tempfile.mkdtemp(prefix="easel-q58-"))
+        self.addCleanup(shutil.rmtree, top, True)
+        lab.build_extension.build(top / "extension", PYODIDE)
+        lab.build_extension.pack(top / "extension", top / "store.zip")
+        with zipfile.ZipFile(top / "store.zip") as z:
+            names = z.namelist()
+            m = json.loads(z.read("manifest.json"))
+            self.assertEqual(z.read("easel.py"), (lab.HERE.parent / "skills" / "easel" / "scripts" / "easel.py").read_bytes())
+        self.assertEqual(sorted(names), sorted(f.relative_to(top / "extension").as_posix() for f in (top / "extension").rglob("*") if f.is_file()))
+        self.assertEqual(m["optional_host_permissions"], ["https://*/*"])
+        self.assertNotIn("host_permissions", m)
+        for icon in m["icons"].values():
+            self.assertIn(icon, names)
 
 
 class Extension(unittest.TestCase):
