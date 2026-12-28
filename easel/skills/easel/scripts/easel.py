@@ -115,7 +115,7 @@ class LongPath(type(Path())):
 if LONG_PATHS:
     Path = LongPath
 
-VERSION = "5.1.1"
+VERSION = "5.1.2"
 REPO = "adamalshoomary/easel"
 # Updates come from the latest published release. EASEL_FROM points at another copy of the release files, for tests.
 RELEASE = (os.environ.get("EASEL_FROM") or "https://github.com/" + REPO + "/releases/latest/download").rstrip("/") + "/"
@@ -444,7 +444,7 @@ def replace_file(src, dst, seconds=3):
 
 def write_text(p: Path, text: str, shared=False):
     """Write a file whole: a stop in the middle leaves the old one. `shared` is for the files that every run on this
-    computer writes. Two runs that start together would move each other's new file away (6.0.0)."""
+    computer writes. Two runs that start together would move each other's new file away (5.1.2)."""
     Path(p).parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + (f".{os.getpid()}" if shared else "") + ".easel-tmp")
     deadline = time.time() + 3
@@ -4730,7 +4730,7 @@ class LocalHTTPServer(ThreadingHTTPServer):
     """The helper's web server on 127.0.0.1. HTTPServer looks up its own name when it starts, and on some Macs that
     lookup took over 10 s, so the run stopped with "the helper did not start" (5.1.0). The name is never used."""
 
-    # On Windows, Python's servers let two programs open one port, and a request then reaches either of them (6.0.0).
+    # On Windows, Python's servers let two programs open one port, and a request then reaches either of them (5.1.2).
     allow_reuse_address = os.name != "nt"
 
     def server_bind(self):
@@ -4742,7 +4742,7 @@ class LocalHTTPServer(ThreadingHTTPServer):
 
 def open_server(first, handler):
     """The helper's web server on the first free port from `first` on. The port is taken in the same step that finds it
-    free, so two runs that start together get two ports (6.0.0)."""
+    free, so two runs that start together get two ports (5.1.2)."""
     for port in range(first, first + PORTS):
         try:
             return LocalHTTPServer(("127.0.0.1", port), handler)
