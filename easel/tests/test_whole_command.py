@@ -65,7 +65,7 @@ class WholeCommand(unittest.TestCase):
         self.home = Path(tempfile.mkdtemp(prefix="easel-q28-home-"))
         self.root = Path(tempfile.mkdtemp(prefix="easel-q28-notes-"))
         self.marker = self.home.name          # in every command line of this test's Chrome
-        self.profile = self.home / "chrome"
+        self.profile = self.home / ("edge" if easel.is_edge(exe) else "chrome")
         easel.make_profile(self.profile)      # the profile that a student's first sign-in leaves
         self.site = fake_canvas.FakeCanvas()
         self.unit = self.root / fake_canvas.FOLDER
@@ -129,7 +129,7 @@ class WholeCommand(unittest.TestCase):
         """This test's Chrome processes, as (pid, is the browser process)."""
         if os.name == "nt":
             out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                                  "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                                  "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | " % self.exe.name +
                                   "ForEach-Object { [string]$_.ProcessId + ' ' + $_.CommandLine }"],
                                  capture_output=True, universal_newlines=True, timeout=120).stdout
         else:
@@ -484,7 +484,7 @@ class WholeCommand(unittest.TestCase):
         self.assertIn("full read", out)
         self.assertIn("finished reading Canvas", self.waiting_note(tab, "easel: reading"))
         self.assertEqual({m for m, path in site.requests if not (m == "GET" or path == "/api/graphql")}, set(), "reads only")
-        self.assertFalse((self.home / "chrome" / "Default" / "Cookies").exists(), "a bookmark run keeps no sign-in")
+        self.assertFalse((self.profile / "Default" / "Cookies").exists(), "a bookmark run keeps no sign-in")
         first = self.notes()
         self.assertNotes(self.expected(), self.masked(first), "bookmark first run")
 

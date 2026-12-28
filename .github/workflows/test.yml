@@ -53,6 +53,19 @@ jobs:
       - name: Run the tests with the keyring
         if: runner.os == 'Linux'
         run: dbus-run-session -- bash -c 'echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && python -m unittest discover -s easel/tests -v'
+      # Every Windows PC has Edge, and some have no Chrome. easel then uses Edge, so the same command runs there too.
+      - name: Run the whole command in Edge
+        if: matrix.python == '3.12'
+        shell: bash
+        working-directory: easel/tests
+        run: |
+          case "$RUNNER_OS" in
+            Windows) export EASEL_CHROME='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' ;;
+            macOS) export EASEL_CHROME='/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' ;;
+            Linux) export EASEL_CHROME="$(command -v microsoft-edge)" ;;
+          esac
+          run='python -m unittest -v test_whole_command.WholeCommand.test_run_command'
+          if [ "$RUNNER_OS" = Linux ]; then dbus-run-session -- bash -c "echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && $run"; else $run; fi
       # The installers download the release files, as they do for a student. A local server answers
       # the way GitHub releases do: a redirect, then the file as application/octet-stream.
       # EASEL_PATH=yes answers the installer's command-path question, as a student's yes does. SHELL names the

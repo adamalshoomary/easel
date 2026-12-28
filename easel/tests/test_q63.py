@@ -8,12 +8,12 @@ import json
 import shutil
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import test_easel as base     # sets EASEL_HOME to a temporary folder before it imports easel
 
 easel = base.easel
+Path = easel.Path             # on Windows it reads a path of any length, and these tests make long ones
 LONG = ("Group 12 final submission for the collaborative project with all appendices, the signed cover sheet and the "
         "statement of who wrote which part of the report")
 VTT = "WEBVTT\n\n1\n00:00:01.000 --> 00:00:04.000\nWelcome to the lecture.\n"
@@ -41,7 +41,10 @@ def long_names():
 class Room(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="easel-q63-"))
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(shutil.rmtree, easel.lp(self.root), True)
+        p = mock.patch.object(base, "Path", Path)
+        p.start()
+        self.addCleanup(p.stop)
 
     def run_unit(self, room, bundle=None):
         deck = base.make_pptx()
@@ -59,7 +62,7 @@ class Room(unittest.TestCase):
         want = None
         for room in (212, 166, 120):
             with self.subTest(room=room):
-                shutil.rmtree(self.root)
+                shutil.rmtree(easel.lp(self.root))
                 self.root.mkdir()
                 u, files = self.run_unit(room)
                 self.assertEqual([f for f in files if easel.units16(f) > room], [])
@@ -76,7 +79,7 @@ class Room(unittest.TestCase):
         names = self.run_unit(None)[1]
         self.assertTrue([f for f in names if f.endswith(f"/Your submission/{LONG}.pdf")], names)
         self.assertGreater(max(map(len, names)), 212)
-        shutil.rmtree(self.root)
+        shutil.rmtree(easel.lp(self.root))
         self.root.mkdir()
         self.assertEqual(self.run_unit(max(map(len, names)))[1], names)
 

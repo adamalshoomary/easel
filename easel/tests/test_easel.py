@@ -2607,6 +2607,28 @@ class SavedSignIn(unittest.TestCase):
         self.assertIn("Nothing was read", r.stdout)
         self.assertEqual(r.returncode, 2)
 
+    def test_edge_does_the_work_without_chrome(self):
+        """Q64: every Windows PC has Edge, and some have no Chrome."""
+        from unittest import mock
+        chrome, edge = self.home / "chrome.exe", self.home / "msedge.exe"
+        env = {k: v for k, v in os.environ.items() if k != "EASEL_CHROME"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(easel, "STATE", self.home), \
+                mock.patch.object(easel, "browser_places", lambda: ([chrome], [edge])):
+            self.assertIsNone(easel.find_chrome())
+            edge.write_bytes(b"")
+            self.assertEqual((easel.find_chrome(), easel.chrome_profile()), (edge, self.home / "edge"))
+            chrome.write_bytes(b"")
+            self.assertEqual((easel.find_chrome(), easel.chrome_profile()), (chrome, self.home / "chrome"))
+            # A student who signed in with Edge installs Chrome later: the sign-in goes on.
+            (self.home / "edge" / "Default").mkdir(parents=True)
+            self.assertEqual(easel.find_chrome(), edge)
+            (self.home / "chrome" / "Default").mkdir(parents=True)
+            self.assertEqual(easel.find_chrome(), chrome)
+        self.assertTrue(easel.user_agent("159.0.1.2", "win32", edge=True).endswith(" Safari/537.36 Edg/159.0.0.0"))
+        self.assertTrue(easel.user_agent("159.0.1.2", "win32").endswith(" Safari/537.36"))
+        names = [{p.name.lower() for p in places} for places in easel.browser_places()]
+        self.assertTrue(names[0] and names[1] and not any(easel.is_edge(n) for n in names[0]) and all(easel.is_edge(n) for n in names[1]), names)
+
     def test_second_run_is_refused(self):
         from unittest import mock
         if sys.platform.startswith("linux") and easel.linux_password_store() is None:
@@ -2822,7 +2844,7 @@ class Bookmark(unittest.TestCase):
             code = easel.bookmark_run(self.args(), True, self.root)
         out = "\n".join(said)
         self.assertEqual(code, 1, out)
-        self.assertIn("Click the easel bookmark on any Canvas page in Chrome", out)
+        self.assertIn("Click the easel bookmark on any Canvas page.", out)
         self.assertIn("- ABC101: not updated: nobody clicked the easel bookmark within", out)
         self.assertFalse(list(self.root.iterdir()), "nothing written")
 
