@@ -5,6 +5,7 @@
 import base64
 import copy
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -38,10 +39,15 @@ def long_names():
     return b
 
 
+def wipe(folder, quiet=False):
+    """Windows deletes a file with a long path only when the folder's own path starts with the long prefix."""
+    shutil.rmtree(easel.long_form(str(folder)) if os.name == "nt" else folder, quiet)
+
+
 class Room(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="easel-q63-"))
-        self.addCleanup(shutil.rmtree, easel.lp(self.root), True)
+        self.addCleanup(wipe, self.root, True)
         p = mock.patch.object(base, "Path", Path)
         p.start()
         self.addCleanup(p.stop)
@@ -62,7 +68,7 @@ class Room(unittest.TestCase):
         want = None
         for room in (212, 166, 120):
             with self.subTest(room=room):
-                shutil.rmtree(easel.lp(self.root))
+                wipe(self.root)
                 self.root.mkdir()
                 u, files = self.run_unit(room)
                 self.assertEqual([f for f in files if easel.units16(f) > room], [])
@@ -79,7 +85,7 @@ class Room(unittest.TestCase):
         names = self.run_unit(None)[1]
         self.assertTrue([f for f in names if f.endswith(f"/Your submission/{LONG}.pdf")], names)
         self.assertGreater(max(map(len, names)), 212)
-        shutil.rmtree(easel.lp(self.root))
+        wipe(self.root)
         self.root.mkdir()
         self.assertEqual(self.run_unit(max(map(len, names)))[1], names)
 

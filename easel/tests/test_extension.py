@@ -290,7 +290,7 @@ class Extension(unittest.TestCase):
         """The notes folder on this computer's disk, with every link checked."""
         files = L.pull(p, "Uni notes")
         top = easel.Path(tempfile.mkdtemp(prefix="easel-q63-"))          # on Windows it takes a path of any length
-        self.addCleanup(shutil.rmtree, easel.lp(top), True)
+        self.addCleanup(shutil.rmtree, easel.long_form(str(top)) if os.name == "nt" else top, True)
         for k, v in files.items():
             f = top / k
             f.parent.mkdir(parents=True, exist_ok=True)
