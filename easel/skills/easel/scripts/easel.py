@@ -632,6 +632,18 @@ def load_manifest(target: Path):
     return {}, 0.0, 0
 
 
+def notes_folder(folder: Path):
+    """The folder that holds the unit folders. `folder` can be one unit's own folder, or lie inside it, when a student
+    opens a terminal there. A new unit belongs beside the others (Q65)."""
+    def is_unit(d):
+        try:
+            return any((d / x).is_file() for x in (".easel/manifest.json", ".easel/unfinished.jsonl", ".canvas-manifest.json"))
+        except OSError:
+            return False
+    units = [d for d in (folder, *folder.parents) if is_unit(d)]
+    return units[-1].parent if units else folder
+
+
 # ---------------------------------------------------------------- a run that stops halfway (Q38)
 # The manifest records what easel wrote, and a run writes it last. A run can stop before that: the terminal window
 # closes, the computer turns off, or a file is open in another program. The next run then took easel's own new text for
@@ -4510,7 +4522,7 @@ def plan_unit(unit: Unit, bundle):
         cname = clean_name(re.sub(r'^[A-Z]{2,5}\d{3,5}\S*\s*', '', bundle['course']['name']))
         if ROOM is not None:
             cname = short_name(cname, max(20, ROOM // 3))
-        unit.target = unit.root / f"{unit.code} {cname}"
+        unit.target = notes_folder(unit.root) / f"{unit.code} {cname}"
         unit.target.mkdir(parents=True, exist_ok=True)
         unit.mode = "full"
     check_identity(unit, bundle)
@@ -5457,6 +5469,9 @@ def setup_run(args, ask=False):
     if not root.is_dir():
         print(f"ROOT_NEEDED: the notes folder does not exist: {root}. Ask the user for the right folder.")
         sys.exit(2)
+    above = notes_folder(root)
+    if above != Path.home().resolve():       # units that sit right in the home folder: a search of it stays out (Q34)
+        root = above
     canvas = args.canvas or cfg.get("canvas")
     host = host_of(canvas or "")
     units = [Unit(c, Path(args.target).resolve() if args.target else find_target(root, c, host), root) for c in args.units]
