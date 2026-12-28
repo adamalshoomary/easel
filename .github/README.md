@@ -8,6 +8,8 @@
 
 <a href="https://adamalshoomary.github.io/easel/#gh-light-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/copy-still.png"><img src="/.github/readme/copy.webp" alt="easel's page in Chrome. A click on Copy 4 units paints one square after another for each unit. Then the page says that the notes are ready." width="620"></picture></a><a href="https://adamalshoomary.github.io/easel/#gh-dark-mode-only"><picture><source media="(prefers-reduced-motion: reduce)" srcset="/.github/readme/copy-still-dark.png"><img src="/.github/readme/copy-dark.webp" alt="easel's page in Chrome. A click on Copy 4 units paints one square after another for each unit. Then the page says that the notes are ready." width="620"></picture></a>
 
+<sub>easel for Chrome and Edge is with Google for review. Until it is out, install the command below.</sub>
+
 </div>
 
 Each unit gets one folder:
@@ -21,11 +23,11 @@ IFB220 Introduction to AI/
 └── Files/              attachments, submissions, feedback PDFs, transcripts, slide text
 ```
 
-easel runs on your computer and only reads Canvas. Canvas data goes from Chrome to your notes folder.
+easel runs on your computer and only reads Canvas. Canvas data goes from your browser to your notes folder.
 
 ### Install
 
-You need Google Chrome and Python 3.8 or newer, on macOS, Windows or Linux.
+You need Google Chrome or Microsoft Edge, and Python 3.8 or newer, on macOS, Windows or Linux.
 
 On macOS or Linux, in Terminal:
 
@@ -49,7 +51,7 @@ In a terminal, type `easel` and your unit codes:
 easel IFB201 IFB220
 ```
 
-The first time, easel asks for your Canvas address, such as `https://canvas.qut.edu.au`, and the folder for your notes. Then it opens a Chrome window on Canvas. Sign in there once. easel keeps that sign-in, and later runs open no window and need no click.
+The first time, easel asks for your Canvas address, such as `https://canvas.qut.edu.au`, and the folder for your notes. Then it opens a browser window on Canvas. Sign in there once. easel keeps that sign-in, and later runs open no window and need no click.
 
 Write your own notes under **My notes**. easel keeps them, and it never changes a file it did not create. A note you edit stays as you left it. Each later run updates the notes and lists what changed.
 
@@ -124,7 +126,7 @@ To let easel keep its own sign-in again, run `easel signin`.
 <summary>What easel reads, keeps and changes</summary>
 
 - When easel opens a feedback file, Canvas marks it as seen.
-- easel keeps its Canvas sign-in in its own Chrome profile, in `.easel/chrome` in your home folder. Chrome encrypts it with a key in your system keychain. easel does not open your everyday Chrome profile for this.
+- easel keeps its Canvas sign-in in its own browser profile, in `.easel` in your home folder. The browser encrypts it with a key in your system keychain. easel does not open your everyday profile for this.
 - On Linux without a desktop keyring, easel keeps no sign-in. Use the bookmark there.
 - In a bookmark run, easel reads one setting of your everyday Chrome, the download folder, to find the marked feedback file that Chrome saves.
 - In a bookmark run, or through Claude in Chrome, marked-up PDFs need third-party cookies for Canvas. Chrome allows them by default.
@@ -132,7 +134,7 @@ To let easel keep its own sign-in again, run `easel signin`.
 - In Claude Code, Codex or Antigravity CLI, the agent sees the folder paths and the summary of each run. The summary can show assessment names, new marks and your average on marked work.
 - If Claude reads Canvas through the Claude in Chrome extension, Claude also sees the address of the Canvas document viewer, which carries a session token.
 - To name a Canvas tool link, easel opens the link's Canvas page. It never opens the tool itself.
-- easel has run live on macOS with QUT Canvas, from a terminal, Claude Code, Codex and Antigravity CLI. On Windows and Linux, automatic tests run the whole command against a made-up Canvas course.
+- easel has run live with QUT Canvas on macOS, from a terminal, Claude Code, Codex and Antigravity CLI, and on Windows with Microsoft Edge. On Linux, automatic tests run the whole command against a made-up Canvas course.
 
 </details>
 

@@ -2583,6 +2583,43 @@ class SavedSignIn(unittest.TestCase):
         finally:
             os.chdir(old)
 
+    def test_a_unit_folder_is_not_the_notes_folder(self):
+        """Q65: a run inside a unit's folder saved that folder, and the next new unit was made inside the old one."""
+        import types
+        from unittest import mock
+        root = self.root.resolve()
+        T = run_unit(make_bundle(), root).target
+        other = copy.deepcopy(make_bundle())
+        other["unit"], other["course"]["name"] = "XYZ200", "XYZ200_26se2 Other Unit"
+
+        def setup(cwd, code, saved=None, given=None, home=None):
+            (self.home / "config.json").unlink() if (self.home / "config.json").exists() else None
+            old = Path.cwd()
+            os.chdir(cwd)
+            try:
+                with mock.patch.dict(os.environ, {"EASEL_HOME": str(self.home)}), mock.patch.object(easel, "STATE", self.home), \
+                        mock.patch.object(easel.Path, "home", return_value=home or self.home):
+                    if saved:
+                        easel.save_config({"canvas": ORIGIN, "root": str(saved)})
+                    args = types.SimpleNamespace(units=[code], root=given, canvas=ORIGIN, target=None)
+                    found, units = easel.setup_run(args, ask=False)
+                    cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+                    if units[0].target is None:
+                        easel.plan_unit(units[0], copy.deepcopy(other))
+                    return found, Path(cfg["root"]), units[0].target
+            finally:
+                os.chdir(old)
+        for cwd in (T, T / "3 Weeks"):
+            self.assertEqual(setup(cwd, "ABC101"), (root, root, T), cwd)
+            self.assertEqual(setup(cwd, "ABC101", given=str(T)), (root, root, T), cwd)
+        # The wrong folder is saved already: the next run corrects it, from any place.
+        self.assertEqual(setup(self.home, "ABC101", saved=T), (root, root, T))
+        self.assertEqual(setup(self.home, "XYZ200", saved=T), (root, root, root / "XYZ200 Other Unit"))
+        shutil.rmtree(root / "XYZ200 Other Unit")
+        # Units that sit right in the home folder: easel does not search it, and a new unit still goes beside the others.
+        found, saved, target = setup(T, "XYZ200", home=root)
+        self.assertEqual((found, saved, target), (T, T, root / "XYZ200 Other Unit"))
+
     def test_agent_gets_needed_lines_and_no_window(self):
         if sys.platform.startswith("linux") and easel.linux_password_store() is None:
             r = self.helper("run", "ABC101")
