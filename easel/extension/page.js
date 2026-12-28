@@ -6,6 +6,7 @@ const PARTS = ['find', 'connect', 'signin', 'blocked', 'ready', 'running'];
 const tell = async (name, more) => { const r = await chrome.runtime.sendMessage({to: 'background', name, ...more}); if (r && r.error) throw new Error(r.error); return r && r.value; };
 const VIEWER = 'https://*.instructure.com/*';        // Canvas's document viewer, which holds marked feedback
 const sites = (canvas) => ({origins: [canvas + '/*', VIEWER]});
+const BROWSER = (navigator.userAgentData?.brands || []).some(b => b.brand === 'Microsoft Edge') ? 'Edge' : 'Chrome';       // the page names the browser that it runs in
 
 let S = (await get('settings')) || {canvas: null, units: [], auto: true};
 let folder = await get('folder') || null, good = await get('good') || null, problem = null;
@@ -18,6 +19,7 @@ const save = async () => { await set('settings', S); bus.postMessage({kind: 'set
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const ago = (t) => { const d = new Date(t), today = new Date().toDateString() === d.toDateString(); return (today ? 'today' : 'on ' + d.toLocaleDateString(undefined, {weekday: 'long', day: 'numeric', month: 'long'})) + ' at ' + d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}); };
+for (const x of document.querySelectorAll('.browser')) x.textContent = BROWSER;
 for (const x of document.querySelectorAll('.chrome')) x.append($('toolbar').content.cloneNode(true));
 
 function show(part, title, ...lead) {
@@ -174,7 +176,7 @@ async function draw() {
     if (!got) {
       // Canvas forgets a session when Chrome closes. Chrome often still holds the university's sign-in, and then this needs no typing.
       if ($('signin').hidden) { show(null, 'Opening Canvas', 'This takes a few seconds.'); if (await tell('renew', {canvas: S.canvas})) got = await read(); }
-      if (!got) { if (asked) await answer(folder, {id: asked.id, state: 'waiting', step: 'Sign in to Canvas on the easel page in Chrome. The update then starts by itself.'}); return show('signin', 'Sign in to Canvas', 'Canvas has signed you out.'); }
+      if (!got) { if (asked) await answer(folder, {id: asked.id, state: 'waiting', step: `Sign in to Canvas on the easel page in ${BROWSER}. The update then starts by itself.`}); return show('signin', 'Sign in to Canvas', 'Canvas has signed you out.'); }
     }
     courses = got;
     if (!courses.length && !all) { all = true; courses = await read() || []; }
@@ -254,7 +256,7 @@ $('open-flag').onclick = () => chrome.tabs.create({url: 'brave://flags/#file-sys
 
 async function choose() {
   let h; try { h = await showDirectoryPicker({id: 'easel', mode: 'readwrite', startIn: 'documents'}); } catch (e) {
-    if (e.name !== 'AbortError') { problem = {title: 'Chrome refused that folder', text: 'Choose a folder inside Documents.'}; drawReady(); }
+    if (e.name !== 'AbortError') { problem = {title: `${BROWSER} refused that folder`, text: 'Choose a folder inside Documents.'}; drawReady(); }
     return false;
   }
   // The folder of one unit holds .easel. The student wants the folder above it.
@@ -285,7 +287,7 @@ $('more').onclick = async () => { all = true; $('more').textContent = 'Loading';
 $('auto').onchange = async () => { S.auto = $('auto').checked; await save(); await tell('auto', {on: S.auto}); };
 
 function progress(m) {
-  const lead = m.scale ? 'Working out the marks you need.' : 'You can close this tab. Keep Chrome open.';
+  const lead = m.scale ? 'Working out the marks you need.' : `You can close this tab. Keep ${BROWSER} open.`;
   if ($('running').hidden) { show('running', good ? 'Updating your notes' : 'Copying your units', lead); $('bars').replaceChildren(); }
   for (const [code, u] of Object.entries(m.units)) {
     let li = $('bars').querySelector(`[data-code="${CSS.escape(code)}"]`);
@@ -302,14 +304,14 @@ function progress(m) {
 }
 
 const WHY = {
-  folder: ['Chrome needs your OK', 'Click the button, then choose "Allow on every visit". Chrome does not ask again after that.'],
+  folder: [`${BROWSER} needs your OK`, `Click the button, then choose "Allow on every visit". ${BROWSER} does not ask again after that.`],
   signin: ['Sign in to Canvas', 'Canvas has signed you out. Your notes stay as they are.'],
   network: ['Canvas did not answer', 'Check the internet connection, then try again. Your notes stay as they are.'],
 };
 /** Take in the end of an update. `good` keeps the last one that worked, so that a failure hides nothing. */
 function finished(last) {
   if (!last) return;
-  problem = last.why ? {why: last.why, title: (WHY[last.why] || ['The update stopped'])[0], text: (WHY[last.why] || [0, `Try again. If it stops again, choose another folder. Chrome said: ${last.error}`])[1]} : null;
+  problem = last.why ? {why: last.why, title: (WHY[last.why] || ['The update stopped'])[0], text: (WHY[last.why] || [0, `Try again. If it stops again, choose another folder. ${BROWSER} said: ${last.error}`])[1]} : null;
   if (last.problems && last.problems.length && !last.why) problem = {title: 'Some notes wait for the next update', text: last.problems.slice(0, 3).join('. ') + (last.problems.length > 3 ? ` and ${last.problems.length - 3} more.` : '.')};
 }
 

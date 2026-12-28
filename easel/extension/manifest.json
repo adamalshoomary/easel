@@ -3,7 +3,7 @@
   "name": "easel: Canvas to Markdown notes",
   "short_name": "easel",
   "version": "0.1",
-  "description": "Copy your Canvas units into Markdown notes on your computer. No extra sign-in.",
+  "description": "Copies your Canvas units into tidy Markdown notes on your computer: weeks, briefs, rubrics, marks and feedback.",
   "minimum_chrome_version": "122",
   "action": {
     "default_title": "easel"
