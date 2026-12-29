@@ -7279,6 +7279,10 @@ def extension_ask(args, ask, root, codes, install, line, exe):
     if a.get("why"):
         say(f"The update stopped in {name}: {a.get('summary')}. Your notes are safe. Run easel again.")
         return 1
+    if a.get("ok"):
+        for code in codes:                     # the last word on a unit can come with the answer
+            if code not in written:
+                say(f"{code}: notes written.")
     for x in str(a.get("summary")).splitlines():
         if x.startswith("Needs you: "):        # the page itself asks about the grade scale
             left = [y for y in x[len("Needs you: "):].rstrip(".").split("; ") if not y.startswith("SCALE_NEEDED")]

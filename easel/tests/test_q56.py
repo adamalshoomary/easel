@@ -77,6 +77,7 @@ class StartsTheExtension(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertRegex(self.opened[0], rf"^chrome-extension://{ID}/page\.html#update=[\w-]+&units=ABC101&full$")
         self.assertIn("ABC101: read.\nABC101: notes written.\n", out)
+        self.assertEqual(out.count("notes written"), 1)
         self.assertIn("1 updated note", out)
         self.assertNotIn("SCALE_NEEDED", out)
         self.assertIn("choose your grade scale on easel's page in Chrome", out)
@@ -187,6 +188,7 @@ class StartsTheExtension(unittest.TestCase):
         with mock.patch.object(easel, "open_address", browser), contextlib.redirect_stdout(out):
             code = easel.extension_run(args, False, self.root)
         self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("ABC101: notes written.\neasel 6.0.0", out.getvalue())       # the last word on a unit can come with the answer
         self.assertIn("1 updated note", out.getvalue())
         self.assertEqual(easel.load_config()["extension"], "mac")
 
