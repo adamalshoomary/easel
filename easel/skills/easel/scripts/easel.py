@@ -769,6 +769,7 @@ class Unit:
         self.first_run = not self.old  # no run of this unit has finished yet
         self.noted = False             # this run has a line in unfinished.jsonl
         self.index_note = None         # INDEX.md as this run wrote it
+        self.news = []                 # the last lines of INDEX.md that said what was new
         self.mode = "update" if target and all((target / d).is_dir() for d in MANAGED[:3]) else "full"
         self.bundle = None
         self.plan = None
@@ -2873,6 +2874,19 @@ def repair_index_record(unit, path, prev):
     return fixed
 
 
+def last_updates(unit, line):
+    """The lines under Last update: this run's, and the last earlier one with news. easel updates by itself every day, so
+    "no changes" would otherwise replace a new mark before the student has seen it (Q69)."""
+    line, old = re.sub(r"; average on marked work [^;]*$", "", line), unit.old.get("news")
+    if old is None:                    # up to 5.1.4, the one line stood in the index only
+        p = index_path(unit)
+        m = OWN_UPDATE.search(read_text(p)) if p.exists() else None
+        old = [m.group(0).split("\n")[2][2:]] if m else []
+    news = [x for x in [line] + old if "no changes on Canvas" not in x and "first run: " not in x]
+    unit.news = news[:2]
+    return [line] + [x for x in news if x != line][:1]
+
+
 def write_index(unit, planner, last_update_lines):
     T, b, P = unit.target, unit.bundle, planner
     c = b["course"]
@@ -2900,7 +2914,6 @@ def write_index(unit, planner, last_update_lines):
         ns.sort(key=lambda n: Path(n["path"]).name)
         lines.append(f"## {title}\n\n" + "\n".join(f"- [{lbl(Path(n['path']).stem)}](NOTE:{n['key']})"
                                                      for n in ns))
-    last_update_lines = [re.sub(r"; average on marked work [^;]*$", "", x) for x in last_update_lines]
     if last_update_lines:
         lines.append("## Last update\n\n" + "\n".join(f"- {x}" for x in last_update_lines))
     path = index_path(unit)
@@ -3149,7 +3162,7 @@ def finalize(unit: Unit, phase="main"):
                     res["removed"].append(e["path"].name)
     changes = {} if unit.first_run else diff_changes(unit.old, P, b)
     summary_lines = summary_for(unit, changes)
-    index_note = write_index(unit, P, [f"{TODAY}: " + "; ".join(summary_lines[1:]) if len(summary_lines) > 1 else f"{TODAY}: no changes on Canvas"])
+    index_note = write_index(unit, P, last_updates(unit, f"{TODAY}: " + ("; ".join(summary_lines[1:]) or "no changes on Canvas")))
     manifest = {
         "version": 4, "easel": VERSION, "canvas": ORIGIN, "course_id": b["course"]["id"], "course_name": b["course"]["name"],
         "course_code": b["course"].get("course_code"), "scraped": TODAY, "scraped_at": b.get("scraped_at"),
@@ -3162,7 +3175,7 @@ def finalize(unit: Unit, phase="main"):
         "assignments": [{"id": a["id"], "name": a["name"], "due_at": a.get("due_at"), "updated_at": a.get("updated_at"),
                          "rubric_criteria": len(a.get("rubric") or []), "graded": (a.get("submission") or {}).get("score") is not None}
                         for a in b.get("assignments") or []],
-        "feedback": P.feedback,
+        "feedback": P.feedback, "news": unit.news,
         "transcripts": [{"key": k, "path": Path(p["path"]).relative_to(T).as_posix(), "sha": p["sha"], "words": p["words"]}
                         for k, p in P.tplan.items() if not p.get("missing") and p.get("sha")],
         "texts": [{"key": k, "path": Path(p["path"]).relative_to(T).as_posix(), "sha": p["sha"], "words": p["words"]}

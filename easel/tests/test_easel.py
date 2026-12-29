@@ -3649,7 +3649,38 @@ class LastUpdate(unittest.TestCase):
         self.assertNotIn("INDEX.md", u.result["edited"])
         self.assertNotIn("edited", self.record())
         run_unit(make_bundle(), self.root)
-        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+        quiet, news = self.last().split("\n")
+        self.assertTrue(quiet.endswith(": no changes on Canvas"), quiet)
+        self.assertIn("annotated feedback saved for Assignment 1", news)
+
+    def test_the_last_news_stays(self):
+        """Q69: easel updates by itself every day. "No changes" replaced a new mark before the student had seen it."""
+        def lines(bundle):
+            u = run_unit(bundle, self.root)
+            self.assertNotIn("INDEX.md", u.result["edited"])
+            return [x.split(": ", 1)[1] for x in self.last().split("\n")]
+        self.assertEqual(lines(make_bundle()), ["no changes on Canvas"], "the first run is no news")
+        a = make_bundle()
+        a["modules"][1]["items"][0]["body_md"] = "Changed on Canvas."
+        (first,) = lines(a)
+        self.assertTrue(first.startswith("updated: Week "), first)
+        for _ in range(3):
+            self.assertEqual(lines(a), ["no changes on Canvas", first])
+        b = copy.deepcopy(a)
+        b["announcements"].append(dict(b["announcements"][0], id=990, title="Exam room"))
+        self.assertEqual(lines(b), ["1 new announcement", first])
+        self.assertEqual(lines(b), ["no changes on Canvas", "1 new announcement"])
+        # A folder from 5.1.4 has its one line in the index only.
+        from unittest import mock
+        c = copy.deepcopy(b)
+        c["announcements"].append(dict(b["announcements"][0], id=991, title="Bring a pencil"))
+        with mock.patch.object(easel, "last_updates", lambda unit, line: [line.split("; average")[0]]):
+            self.assertEqual(lines(c), ["1 new announcement"])
+        f = self.T / ".easel" / "manifest.json"
+        m = json.loads(f.read_text(encoding="utf-8"))
+        del m["news"]
+        f.write_text(json.dumps(m), encoding="utf-8")
+        self.assertEqual(lines(c), ["no changes on Canvas", "1 new announcement"])
 
     def test_a_real_edit_stays(self):
         text = self.index.read_text(encoding="utf-8")
@@ -3657,7 +3688,7 @@ class LastUpdate(unittest.TestCase):
         for u in (self.feedback(), run_unit(make_bundle(), self.root)):
             self.assertIn("Start early!", self.index.read_text(encoding="utf-8"))
             self.assertEqual(u.result["edited"].count("INDEX.md"), 1)
-        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+        self.assertTrue(self.last().split("\n")[0].endswith(": no changes on Canvas"), self.last())
 
     def stale(self, line):
         """INDEX.md as 5.1.0 left it: an older line under Last update, and a record of the newer one."""
@@ -3672,7 +3703,7 @@ class LastUpdate(unittest.TestCase):
     def test_a_stale_line_from_510_is_repaired(self):
         self.stale("- 2026-12-20: updated: Week 01 - Basics")
         u = run_unit(make_bundle(), self.root)
-        self.assertTrue(self.last().endswith(": no changes on Canvas"), self.last())
+        self.assertTrue(self.last().split("\n")[0].endswith(": no changes on Canvas"), self.last())
         self.assertNotIn("INDEX.md", u.result["edited"])
         copy_ = next((self.T / ".easel" / "backups").rglob("INDEX.md"))
         self.assertIn("2026-12-20: updated: Week 01 - Basics", copy_.read_text(encoding="utf-8"))
