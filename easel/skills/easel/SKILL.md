@@ -47,6 +47,7 @@ Read every line of the output, and act on each of these lines:
 
 - `easel updated` or `easel repaired`: tell the user that line in one sentence.
 - `EXTENSION_STEP:`: tell the user the instruction after the colon, in plain words. easel goes on by itself when the user has done it.
+- `easel in Chrome did not answer, so nothing was updated` (or Edge): tell the user what the line asks for. When the user has done it, run step 2 again.
 - `NEW:`: after the report, tell the user that line in one sentence, with its link.
 - `BOOKMARK_CLICK:`: tell the user the instruction after the colon, in plain words. For example: "Click the easel bookmark on any Canvas page."
 - `If the browser asks where to save a file`: tell the user to click **Save** in that box.

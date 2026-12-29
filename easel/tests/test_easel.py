@@ -3674,7 +3674,7 @@ class LastUpdate(unittest.TestCase):
         from unittest import mock
         c = copy.deepcopy(b)
         c["announcements"].append(dict(b["announcements"][0], id=991, title="Bring a pencil"))
-        with mock.patch.object(easel, "last_updates", lambda unit, line: [line.split("; average")[0]]):
+        with mock.patch.object(easel, "last_updates", lambda unit, bits: [f"{easel.TODAY}: " + bits[0]]):
             self.assertEqual(lines(c), ["1 new announcement"])
         f = self.T / ".easel" / "manifest.json"
         m = json.loads(f.read_text(encoding="utf-8"))

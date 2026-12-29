@@ -24,6 +24,7 @@ Python 3.8 or newer, standard library only. Runs on macOS, Windows and Linux.
 """
 from __future__ import annotations
 
+import atexit
 import filecmp
 import fnmatch
 import hashlib
@@ -691,6 +692,14 @@ def finish_renames(T, line):
             replace_file(aside, to)
 
 
+class StoppedInBrowser(Exception):
+    """Chrome or Edge closed while easel's extension gave notes new names. It keeps their text in its own storage until
+    it has finished, so nobody else can finish it (Q56)."""
+
+
+INSTALL = None         # the name of this install, when this file runs inside the extension
+
+
 def pick_up(unit):
     """Take over what a stopped run wrote: `unit.old` becomes the record of the files as they are on disk."""
     T = unit.target
@@ -705,6 +714,11 @@ def pick_up(unit):
             continue            # the line that the run stopped in
         if isinstance(x, dict):
             lines.append(x)
+    held = next((x["extension"] for x in lines if x.get("extension")), None)
+    if held and held != INSTALL and time.time() - p.stat().st_mtime < 7 * 86400:      # after a week, that install is gone
+        raise StoppedInBrowser("not updated: your browser closed while easel gave these notes new names. Open easel in that browser "
+                               "and click Update now, so that it can finish. Then run easel again")
+    lines = [x for x in lines if not x.get("extension")]
     manifest = T / ".easel" / "manifest.json"
     if manifest.exists() and any(x.get("manifest") == sha(read_text(manifest)) for x in lines):
         remove_file(p)          # the run stopped after its last file, so the manifest holds it all
@@ -769,7 +783,7 @@ class Unit:
         self.first_run = not self.old  # no run of this unit has finished yet
         self.noted = False             # this run has a line in unfinished.jsonl
         self.index_note = None         # INDEX.md as this run wrote it
-        self.news = []                 # the last lines of INDEX.md that said what was new
+        self.earlier, self.news = None, []       # the lines of INDEX.md that said what was new: before this run, and now
         self.mode = "update" if target and all((target / d).is_dir() for d in MANAGED[:3]) else "full"
         self.bundle = None
         self.plan = None
@@ -2760,6 +2774,7 @@ def check_links(T: Path):
             t = read_text(md)
             if re.search(r"\((?:FILE|NOTE|PATH):[^)]+\)", t) or TRANSCRIPT_RE.search(t):
                 leftovers.append(md.name)
+            mine = t.find("\n" + MY_NOTES + "\n")
             for m in re.finditer(r"\]\(([^)\s]+)\)", t):
                 u = m.group(1).strip("<>")
                 if u.startswith(("http", "mailto:", "#", "$", "tel:")):
@@ -2770,7 +2785,7 @@ def check_links(T: Path):
                     refs.add(p)
                 else:
                     bad += 1
-                    broken.append(f"{md.relative_to(T).as_posix()} -> {u}")
+                    broken.append(f"{md.relative_to(T).as_posix()}{' (My notes)' if 0 <= mine < m.start() else ''} -> {u}")
     orphans = [f.relative_to(T).as_posix() for f in (T / "Files").rglob("*")
                if f.is_file() and f.name != ".DS_Store" and f.resolve() not in refs] if (T / "Files").is_dir() else []
     return ok, bad, broken, leftovers, orphans
@@ -2874,17 +2889,20 @@ def repair_index_record(unit, path, prev):
     return fixed
 
 
-def last_updates(unit, line):
+def last_updates(unit, bits):
     """The lines under Last update: this run's, and the last earlier one with news. easel updates by itself every day, so
     "no changes" would otherwise replace a new mark before the student has seen it (Q69)."""
-    line, old = re.sub(r"; average on marked work [^;]*$", "", line), unit.old.get("news")
-    if old is None:                    # up to 5.1.4, the one line stood in the index only
-        p = index_path(unit)
-        m = OWN_UPDATE.search(read_text(p)) if p.exists() else None
-        old = [m.group(0).split("\n")[2][2:]] if m else []
-    news = [x for x in [line] + old if "no changes on Canvas" not in x and "first run: " not in x]
-    unit.news = news[:2]
-    return [line] + [x for x in news if x != line][:1]
+    if unit.earlier is None:           # the feedback step writes the index again, and by then the line there is this run's
+        unit.earlier = unit.old.get("news")
+        if unit.earlier is None:       # up to 5.1.4, the one line stood in the index only
+            p = index_path(unit)
+            m = OWN_UPDATE.search(read_text(p)) if p.exists() else None
+            unit.earlier = [x for x in ([m.group(0).split("\n")[2][2:]] if m else []) if not re.search(r"INCOMPLETE|no changes on Canvas|first run: ", x)]
+    old = unit.earlier
+    bits = [b for b in bits if not b.startswith("average on marked work")]
+    news = [] if unit.first_run else [b for b in bits if not b.startswith(("INCOMPLETE, ", "no changes on Canvas"))]
+    unit.news = (([f"{TODAY}: " + "; ".join(news)] if news else []) + old)[:2]
+    return [f"{TODAY}: " + ("; ".join(bits) or "no changes on Canvas")] + old[:1]
 
 
 def write_index(unit, planner, last_update_lines):
@@ -3162,7 +3180,7 @@ def finalize(unit: Unit, phase="main"):
                     res["removed"].append(e["path"].name)
     changes = {} if unit.first_run else diff_changes(unit.old, P, b)
     summary_lines = summary_for(unit, changes)
-    index_note = write_index(unit, P, last_updates(unit, f"{TODAY}: " + ("; ".join(summary_lines[1:]) or "no changes on Canvas")))
+    index_note = write_index(unit, P, last_updates(unit, summary_lines[1:]))
     manifest = {
         "version": 4, "easel": VERSION, "canvas": ORIGIN, "course_id": b["course"]["id"], "course_name": b["course"]["name"],
         "course_code": b["course"].get("course_code"), "scraped": TODAY, "scraped_at": b.get("scraped_at"),
@@ -3643,7 +3661,7 @@ def full_report(unit, changes):
     # The student owns a note that they wrote or changed. Its links stand in this report, and the chat says nothing about them.
     theirs = {p.relative_to(T).as_posix() for p in P.user_notes}
     kept = {name for x in (unit.result, unit.result.get("transcripts") or {}, unit.result.get("texts") or {}) for name in x.get("edited") or []}
-    ours = [x for x in (line.split(" -> ")[0] for line in broken) if x not in theirs and x.rsplit("/", 1)[-1] not in kept]
+    ours = [x for x in (line.split(" -> ")[0] for line in broken) if x not in theirs and x.rsplit("/", 1)[-1] not in kept and not x.endswith(" (My notes)")]
     unit.checks = {"links_ok": ok, "links_bad": bad, "links_ours": len(ours), "leftovers": len(leftovers), "user_changed": len(changed_user), "orphans": len(orphans),
                    "personal_changed": len(unit.result.get("personal_changed") or [])}
     acts = {}
@@ -4680,6 +4698,9 @@ class Server:
                                 return self.reply(200, u.answer, "application/json")
                             try:
                                 need, keys = plan_unit(u, bundle)
+                            except StoppedInBrowser as e:
+                                u.error = str(e)
+                                return self.reply(200, json.dumps({"error": str(e)}), "application/json")
                             except Exception as e:
                                 u.error = f"planning failed: {e}\n{traceback.format_exc()}"
                                 return self.reply(200, json.dumps({"error": str(e)}), "application/json")
@@ -4706,7 +4727,7 @@ class Server:
                         if n > 0:           # the connection broke. Half a file is no file, and the page sends it again.
                             part.unlink()
                             return None
-                        os.replace(part, dst)
+                        replace_file(part, dst)
                         if web_page(dst, (u.bundle.get("files") or {}).get(fid) or {}):
                             dst.unlink()
                             u.failed[fid] = "web page"
@@ -4836,6 +4857,7 @@ def serve(args, ready=None, stop=None, feedback_dirs=None):
         Run(args.run).set(state="busy")
         return
     try:
+        claim_folder(Path(args.root or ".").resolve())
         serve_units(args, ready, stop, feedback_dirs)
     finally:
         for lock in locks:
@@ -5556,6 +5578,7 @@ def cmd_start(args):
     if unit_is_busy(root, args.units):
         print(BUSY)
         sys.exit(2)
+    wait_for_extension(root)
     run_id = new_run_id()
     run = Run(run_id)
     write_text(STATE / "last", run_id, shared=True)
@@ -5955,6 +5978,7 @@ def cmd_refresh(args):
     """Rewrite notes from the last Canvas data on this computer, with no browser. For --reset-edited and a new grade scale."""
     cfg = load_config()
     root = Path(args.root).expanduser().resolve() if args.root else Path(cfg.get("root") or ".").resolve()
+    claim_folder(root)
     print(refresh_units(args.units, root, args.reset_edited))
 
 
@@ -7058,12 +7082,19 @@ def bookmark_run(args, ask, root):
 # A student can have easel in Chrome or Edge, with no Python and no second sign-in. Its extension writes one small file
 # into each notes folder that it keeps. The command finds that file, opens one page of the extension, and follows the
 # answer in .easel/last-update.json. When the extension is gone, the command updates the notes itself, as before.
+#
+# Two updates at once would mix their notes. So each side says every 4 seconds that it is at work: the extension in
+# last-update.json, for every update, and the command in .easel/command.json, for an update of its own. Each one writes
+# its word first and looks at the other's after that, so one of them always sees the other. The extension keeps its turn
+# and waits, and the command steps back.
 
 EXTENSION_STORE = "https://chromewebstore.google.com/detail/iaeenpkakfppecnkokmjdkapndnbeool"
 EXTENSION_LOOK_S = 15          # no answer yet: the page can be waiting for the student's OK for the folder
-EXTENSION_GIVE_UP_S = 120      # still no answer: the extension is not on this computer
+EXTENSION_GIVE_UP_S = 120      # still no answer: the extension is not on this computer, or nobody clicked
 EXTENSION_SIGN_IN_S = 600
 EXTENSION_SILENT_S = 90        # a running update says so every 4 seconds
+EXTENSION_FRESH_S = 20         # a word older than this is from an update that was cut short
+EXTENSION_MISSES = 3           # so often in a row without an answer, and the command stops asking
 EXTENSION_WHY = {"signin": "Canvas has signed you out. Sign in to Canvas in {browser}, then run easel again.",
                  "network": "Canvas did not answer. Check the internet connection, then run easel again.",
                  "folder": "{browser} needs your OK for the notes folder. Click the button on easel's page there, then run easel again.",
@@ -7078,26 +7109,54 @@ def small_json(path):
         return {}
 
 
-def extension_entry(root: Path):
-    """What easel's extension says about a notes folder that it keeps, or None. A synced folder can hold the lines of
-    several computers. This one remembers which line is its own, and which lines never answered here."""
-    installs = {k: v for k, v in (small_json(root / ".easel" / "extension.json").get("installs") or {}).items()
-                if isinstance(v, dict) and re.fullmatch(r"[a-p]{32}", str(v.get("id"))) and v.get("browser") in ("Chrome", "Edge") and isinstance(v.get("units"), list)}
+def fresh(word):
+    """Was this said a moment ago? The time comes from the program that wrote it, in milliseconds."""
+    at = word.get("at")
+    return isinstance(at, (int, float)) and abs(time.time() * 1000 - at) < EXTENSION_FRESH_S * 1000
+
+
+def extension_busy(root):
+    a = small_json(root / ".easel" / "last-update.json")
+    return a.get("state") == "running" and fresh(a)
+
+
+def extension_lines(root: Path):
+    """What easel's extension says about a notes folder that it keeps: one line for each browser that has it, the
+    likeliest one first, as (name of the install, line, browser program). A synced folder can hold the lines of several
+    computers, and a student can move from one browser to the other."""
     cfg = load_config()
-    if cfg.get("extension") in installs:
-        return installs[cfg["extension"]]
-    if set(installs) <= set(cfg.get("extension_silent") or []):
-        return None
-    return max(installs.values(), key=lambda v: str(v.get("updated")))
+    here, silent = cfg.get("extension"), cfg.get("extension_silent")
+    silent = silent if isinstance(silent, dict) else {}
+    system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Linux")
+    own, places, found = os.environ.get("EASEL_CHROME"), dict(zip(("Chrome", "Edge"), browser_places())), []
+    for k, v in (small_json(root / ".easel" / "extension.json").get("installs") or {}).items():
+        if not (isinstance(v, dict) and re.fullmatch(r"[a-p]{32}", str(v.get("id"))) and v.get("browser") in places and isinstance(v.get("units"), list)):
+            continue
+        exe = Path(own) if own else next((p for p in places[v["browser"]] if p.is_file()), None)
+        if (v.get("os") or system) != system or not exe or not exe.is_file():
+            continue            # another computer's
+        miss = silent.get(k) or {}
+        # An install that answered here before gets another try as soon as it has updated the notes again.
+        if miss.get("n", 0) >= EXTENSION_MISSES and not (k == here and str(v.get("updated")) > str(miss.get("updated"))):
+            continue
+        found.append((k, v, exe))
+    day = lambda v: str(v.get("updated"))[:10]
+    newest = max((day(v) for _, v, _ in found), default="")
+    return sorted(found, key=lambda x: (x[0] == here and day(x[1]) == newest, str(x[1].get("updated"))), reverse=True)
 
 
 def extension_keeps(args):
     """Does the extension keep the folder that this run is about? A look before the folder is settled."""
     home, cwd = Path.home().resolve(), Path.cwd().resolve()
     for p in (args.root, None if cwd == home else cwd, load_config().get("root")):
-        if p and extension_entry(notes_folder(Path(p).expanduser().resolve())):
+        if p and extension_lines(notes_folder(Path(p).expanduser().resolve())):
             return True
     return False
+
+
+def own_way():
+    """Can the command read Canvas itself, with a sign-in or a bookmark that it has already?"""
+    return bool(load_config().get("bookmark")) or any((STATE / n / "Default").is_dir() for n in ("chrome", "edge"))
 
 
 def open_address(exe: Path, address):
@@ -7114,23 +7173,48 @@ def open_address(exe: Path, address):
 
 def extension_run(args, ask, root):
     """The update through easel's extension. Returns the exit code, or None when easel has to update the notes itself."""
-    entry = extension_entry(root)
     codes = [c.upper() for c in args.units]
-    if not entry or not set(codes) <= set(entry["units"]) or any((args.media, args.tidy, args.no_feedback, args.refresh_feedback, args.reset_edited, args.target)):
+    if any((args.media, args.tidy, args.no_feedback, args.refresh_feedback, args.reset_edited, args.target)):
         return None
-    name = entry["browser"]
-    own = os.environ.get("EASEL_CHROME")
-    exe = Path(own) if own else next((p for p in dict(zip(("Chrome", "Edge"), browser_places()))[name] if p.is_file()), None)
-    if not exe or not exe.is_file():
-        return None
-    ref, path = new_run_id(), root / ".easel" / "last-update.json"
+    missed = []
+    for install, line, exe in [x for x in extension_lines(root) if set(codes) <= set(x[1]["units"])][:2]:
+        code = extension_ask(args, ask, root, codes, install, line, exe)
+        if code != "no answer":
+            return code
+        missed.append(line["browser"])
+    if missed and not own_way():
+        say(f"easel in {missed[0]} did not answer, so nothing was updated. Open easel in {missed[0]}, click the button there, and choose "
+            "\"Allow on every visit\". Then run easel again.")
+        return 1
+    if missed:
+        say(f"easel in {missed[0]} did not answer, so easel updates the notes itself.")
+    return None
+
+
+def extension_ask(args, ask, root, codes, install, line, exe):
+    """One update through one browser. Returns the exit code, None when easel has to do it itself, or "no answer"."""
+    name, ref, path = line["browser"], new_run_id(), root / ".easel" / "last-update.json"
+    silent = load_config().get("extension_silent")
+    miss = (silent if isinstance(silent, dict) else {}).get(install) or {}
+    limit = EXTENSION_GIVE_UP_S / (2 if miss else 1)
 
     def tell(text):
         say(text if ask else "EXTENSION_STEP: " + text)
 
+    def remember(here=None, miss=None):
+        cfg = load_config()
+        quiet = cfg.get("extension_silent")
+        quiet = dict(quiet) if isinstance(quiet, dict) else {}
+        quiet.pop(install, None)
+        if miss:
+            quiet[install] = miss
+        new = dict(cfg, extension_silent=quiet, **({"extension": here} if here else {}))
+        if new != cfg:
+            save_config(new)
+
     say(f"easel's extension updates the notes in {name}.")
     try:
-        open_address(exe, f"chrome-extension://{entry['id']}/page.html#update={ref}&units={','.join(codes)}" + ("&full" if args.full else ""))
+        open_address(exe, f"chrome-extension://{line['id']}/page.html#update={ref}&units={','.join(codes)}" + ("&full" if args.full else ""))
     except (OSError, subprocess.SubprocessError):
         return None
     t0, told, read, written = time.time(), set(), set(), set()
@@ -7168,33 +7252,95 @@ def extension_run(args, ask, root):
             if now - beat[1] > EXTENSION_SILENT_S:
                 say(f"easel stopped in {name} before the update ended. Your notes are safe. Run easel again to finish it.")
                 return 1
-        elif now - t0 > EXTENSION_GIVE_UP_S:
-            cfg = load_config()
-            cfg.pop("extension", None)
-            cfg["extension_silent"] = sorted(small_json(root / ".easel" / "extension.json").get("installs") or {})
-            save_config(cfg)
-            say("easel's extension did not answer, so easel updates the notes itself.")
-            return None
+        elif a.get("state") == "running" and fresh(a):
+            t0 = now       # the daily update, or one from easel's page. The page starts this one after it.
+            if "busy" not in told:
+                told.add("busy")
+                say(f"easel is updating the notes in {name} already. This update follows it.")
+        elif now - t0 > limit:
+            remember(miss={"n": miss.get("n", 0) + 1, "updated": line.get("updated")})
+            return "no answer"
         elif now - t0 > EXTENSION_LOOK_S and "look" not in told:
             told.add("look")
-            tell(f"Look at easel's page in {name}. If it has a button, click it, then choose \"Allow on every visit\". easel waits up to 2 minutes.")
-    if a.get("install"):
-        cfg = load_config()
-        if cfg.get("extension") != a["install"]:
-            save_config(dict(cfg, extension=a["install"], extension_silent=[]))
+            tell(f"Look at easel's page in {name}. If it has a button, click it, then choose \"Allow on every visit\". easel waits up to {limit / 60:.0f} minute{'s' if limit > 60 else ''}.")
+    remember(here=str(a.get("install") or install))
+    if a.get("why") == "units":
+        if own_way():
+            say(f"easel in {name} does not keep all of these units now, so easel updates them itself.")
+            return None
+        say(f"easel in {name} does not keep {a.get('summary')} now. Tick it on easel's page there, then run easel again.")
+        return 1
     if a.get("why") in EXTENSION_WHY:
         say(EXTENSION_WHY[a["why"]].format(browser=name))
         return 1
     if a.get("why"):
         say(f"The update stopped in {name}: {a.get('summary')}. Your notes are safe. Run easel again.")
         return 1
-    say("\n".join(line for line in str(a.get("summary")).splitlines() if "SCALE_NEEDED" not in line))
+    for x in str(a.get("summary")).splitlines():
+        if x.startswith("Needs you: "):        # the page itself asks about the grade scale
+            left = [y for y in x[len("Needs you: "):].rstrip(".").split("; ") if not y.startswith("SCALE_NEEDED")]
+            x = "Needs you: " + "; ".join(left) + "." if left else ""
+        if x:
+            say(x)
     for x in a.get("problems") or []:
         say(f"Needs you: {x}")
     if a.get("scale_needed"):
         say(f"Needs you: choose your grade scale on easel's page in {name}. Canvas does not show one.")
     say(f"Notes: {root}")
     return 0 if a.get("ok") else 1
+
+
+CLAIMED = {}       # the notes folders that this program is updating itself
+
+
+def wait_for_extension(root, told=False):
+    if extension_busy(root) and not told:
+        say("easel's extension is updating these notes now. easel waits until it has finished.")
+        told = True
+    while extension_busy(root):
+        time.sleep(1)
+    return told
+
+
+def claim_folder(root):
+    """Before an update of easel's own: wait while the extension writes this folder, and keep it waiting from then on."""
+    d = root / ".easel"
+    if str(root) in CLAIMED or not small_json(d / "extension.json"):
+        return
+
+    def beat():
+        try:
+            write_text(d / "command.json", json.dumps({"at": int(time.time() * 1000)}))
+        except OSError:
+            pass
+
+    def leave():
+        try:
+            (d / "command.json").unlink()
+        except OSError:
+            pass
+    told = False
+    while True:
+        beat()
+        time.sleep(0.5)
+        if not extension_busy(root):
+            break
+        leave()
+        told = wait_for_extension(root, told)
+    stop = CLAIMED[str(root)] = threading.Event()
+
+    def keep_on():
+        while not stop.wait(4):
+            beat()
+
+    def end():
+        stop.set()
+        worker.join(5)
+        leave()
+        CLAIMED.pop(str(root), None)
+    worker = threading.Thread(target=keep_on, daemon=True)
+    worker.start()
+    atexit.register(end)
 
 
 def about_extension(root):
@@ -7341,6 +7487,7 @@ def cmd_run(args):
         code = extension_run(args, ask, root)
         if code is not None:
             return code
+        claim_folder(root)
         if bookmark:
             code = bookmark_run(args, ask, root)
         else:

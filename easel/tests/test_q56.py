@@ -101,13 +101,16 @@ class StartsTheExtension(unittest.TestCase):
 
     def test_without_an_answer_easel_does_the_work(self):
         self.keep(mac={})
-        self.assertIsNone(self.run_it()[0])
-        self.assertEqual(len(self.opened), 1)
-        self.assertIsNone(self.run_it()[0])
-        self.assertEqual(len(self.opened), 1, "the browser opens no second time for an extension that is not there")
+        code, out = self.run_it()
+        self.assertEqual(code, 1)
+        self.assertIn("did not answer, so nothing was updated", out)          # easel has no sign-in of its own yet
+        (self.home / "chrome" / "Default").mkdir(parents=True)
+        for opened in (2, 3, 3):                                               # after three misses, easel stops asking
+            self.assertIsNone(self.run_it()[0])
+            self.assertEqual(len(self.opened), opened)
         self.keep(mac={}, pc={"browser": "Edge", "updated": "2026-12-30T00:00:00Z"})
         code, out = self.run_it([(0.1, {"state": "done", "ok": True, "summary": SUMMARY, "install": "pc"})])
-        self.assertEqual((code, len(self.opened)), (0, 2), "a new install gets a try")
+        self.assertEqual((code, len(self.opened)), (0, 4), "a new install gets a try")
         self.assertIn("in Edge", out)
 
     def test_a_browser_that_closes(self):

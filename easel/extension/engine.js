@@ -1,5 +1,5 @@
 // One update, out of sight: reads Canvas with scrape.js, gives the data to the note writer (worker.js), and tells the page.
-import {get, set, channel, answer, keep} from './store.js';
+import {get, set, channel, answer, keep, commandBusy} from './store.js';
 import {scrape} from './scrape.gen.js';
 import {view} from './viewer.gen.js';
 
@@ -67,36 +67,47 @@ async function marked(doc, run) {
   } catch (e) { return {key: doc.key, status: 'error ' + String(e).slice(0, 160)}; }
 }
 
+const STUCK = 15 * 60000;        // no news for so long: a request to Canvas hangs, and the next update starts afresh
 let now = null;
 async function run(options) {
   const t0 = performance.now(), secs = () => Math.round((performance.now() - t0) / 100) / 10;
   const settings = await get('settings'), folder = await get('folder');
   const id = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
   now = {kind: 'progress', scale: !!options.scale, run: id, auto: !!options.auto, stage: 'start', units: {}};
-  const some = options.only ? settings.units.filter(u => options.only.includes(u.code)) : [], units = some.length ? some : settings.units;
+  const units = options.only ? settings.units.filter(u => options.only.includes(u.code)) : settings.units, whole = units.length === settings.units.length;
+  const gone = (options.only || []).filter(c => !units.some(u => u.code === c));       // the student unticked it since
   for (const u of units) now.units[u.code] = {stage: 'read', name: u.name, need: 0, got: 0};
+  let w = null, beat = 0, dog = 0, moved = performance.now(), ended = false, said = Promise.resolve();
   const tell = (unit, m) => {
+    moved = performance.now();
     if (m.log) return;
     const x = unit ? now.units[unit] : now;
     for (const [k, v] of Object.entries(m)) x[k] = k === 'got' ? (x.got || 0) + v : v;
     page.postMessage(now);
   };
-  // Who asked for this update hears from it every few seconds, so a browser that closed does not keep them waiting.
-  let w = null, beat = 0, said = Promise.resolve();
-  const running = () => { said = said.then(() => answer(folder, {id: options.asked, state: 'running', units: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.stage]))})); return said; };
+  // Every update says every few seconds that it is on. Who asked for it knows then that the browser is still open, and the
+  // easel command stays out of the folder.
+  const running = () => { said = said.then(() => answer(folder, {id: options.asked || null, state: 'running', units: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.stage]))})); return said; };
   const end = async (r) => {
+    if (ended) return;
+    ended = true;
     const last = {at: Date.now(), run: id, auto: !!options.auto, asked: options.asked || null, seconds: secs(), ...r};
-    clearInterval(beat); await said;
-    await set('last', last);
-    if (options.asked) await answer(folder, {id: options.asked, state: 'done', ok: !!r.ok, why: r.why || null, summary: r.text || r.error || '', scale_needed: !!r.scale, problems: r.problems || []});
+    clearInterval(beat); clearInterval(dog); await said;
+    if (r.why !== 'units') await set('last', last);
+    if (whole && !options.scale && r.why !== 'network') await set('whole', last.at);       // the daily update counts from here
+    await answer(folder, {id: options.asked || null, state: 'done', ok: !!r.ok, why: r.why || null, summary: r.text || r.error || '', scale_needed: !!r.scale, problems: r.problems || []});
     await set('history', [last, ...((await get('history')) || [])].slice(0, 30));
     if (w) w.end();
     await ask('finished', {last});         // the background script closes this page, then tells easel's page
   };
   try {
-    if (options.asked) { await running(); beat = setInterval(running, 4000); }
+    if (gone.length) return await end({ok: false, why: 'units', error: gone.join(', ')});
+    await running(); beat = setInterval(running, 4000);
+    dog = setInterval(() => { if (performance.now() - moved > STUCK) end({ok: false, why: 'network'}); }, 5000);
     tell(null, {stage: 'start'});
     if (!folder || await folder.queryPermission({mode: 'readwrite'}) !== 'granted') return await end({ok: false, why: 'folder'});
+    for (let n = 0; await commandBusy(folder); n++) { tell(null, {waits: true}); await new Promise(r => setTimeout(r, 1500)); }
+    tell(null, {waits: false});
     w = writer();
     if (options.scale) {
       // The scale changes the Grades notes only. They come from the data of the last update, so Canvas is not asked.
@@ -128,7 +139,7 @@ async function run(options) {
     }
     const r = await w.call('finish', {});
     if (r.units.some(u => u.ok)) await keep(folder, settings.units.map(u => u.code));
-    await end({ok: r.units.every(u => u.ok) && !problems.length, scale: /SCALE_NEEDED/.test(r.text), text: r.text, units: r.units, logs: r.logs, problems, times, marks: r.marks,
+    await end({ok: r.units.every(u => u.ok) && !problems.length, scale: /SCALE_NEEDED/.test(r.text) && !settings.scale, text: r.text, units: r.units, logs: r.logs, problems, times, marks: r.marks,
       flush: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.flush && {...u.flush}]))});
   } catch (e) {
     const error = String(e && e.message || e);

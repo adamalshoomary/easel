@@ -107,6 +107,7 @@ function row(c, code, name, chosen) {
     if (box.checked) add(c); else S.units = S.units.filter(u => u.code !== code);
     S.units.sort((a, b) => a.code.localeCompare(b.code));
     await save(); drawUnits();
+    if (good && folder) keep(folder, S.units.map(u => u.code));          // the easel command asks for these units
     $('units').querySelector(`[data-id="${c.id}"] input`)?.focus();
   };
   const side = el('span', {className: 'side' + (n.bad ? ' bad' : '')}, n.side || (chosen ? '' : (c.term && c.term.start_at && c.term.name) || ''));
@@ -182,7 +183,10 @@ async function draw() {
     }
     courses = got;
     if (!courses.length && !all) { all = true; courses = await read() || []; }
-  } catch (e) { problem = {why: 'network', title: 'Canvas did not answer', text: 'Check the internet connection, then try again. Your notes stay as they are.'}; drawReady(); return; }
+  } catch (e) {
+    if (asked) { await answer(folder, {id: asked.id, state: 'done', ok: false, why: 'network', summary: ''}); asked = null; }
+    problem = {why: 'network', title: 'Canvas did not answer', text: 'Check the internet connection, then try again. Your notes stay as they are.'}; drawReady(); return;
+  }
   // Canvas answers now, so an earlier trouble with the sign-in or the connection is over.
   if (problem && (problem.why === 'signin' || problem.why === 'network')) problem = null;
   if (problem && problem.why === 'folder' && folder && await folder.queryPermission({mode: 'readwrite'}) === 'granted') problem = null;
@@ -292,8 +296,8 @@ $('more').onclick = async () => { all = true; $('more').textContent = 'Loading';
 $('auto').onchange = async () => { S.auto = $('auto').checked; await save(); await tell('auto', {on: S.auto}); };
 
 function progress(m) {
-  const lead = m.scale ? 'Working out the marks you need.' : `You can close this tab. Keep ${BROWSER} open.`;
-  if ($('running').hidden) { show('running', good ? 'Updating your notes' : 'Copying your units', lead); $('bars').replaceChildren(); }
+  const lead = m.scale ? 'Working out the marks you need.' : m.waits ? 'The easel command is updating these notes. This update follows it.' : `You can close this tab. Keep ${BROWSER} open.`;
+  if ($('running').hidden) { show('running', good ? 'Updating your notes' : 'Copying your units', lead); $('bars').replaceChildren(); } else if ($('lead').textContent !== lead) $('lead').replaceChildren(lead);
   for (const [code, u] of Object.entries(m.units)) {
     let li = $('bars').querySelector(`[data-code="${CSS.escape(code)}"]`);
     if (!li) {
@@ -316,7 +320,7 @@ const WHY = {
 };
 /** Take in the end of an update. `good` keeps the last one that worked, so that a failure hides nothing. */
 function finished(last) {
-  if (!last) return;
+  if (!last || last.why === 'units') return;
   problem = last.why ? {why: last.why, title: (WHY[last.why] || ['The update stopped'])[0], text: (WHY[last.why] || [0, `Try again. If it stops again, choose another folder. ${BROWSER} said: ${last.error}`])[1]} : null;
   if (last.problems && last.problems.length && !last.why) problem = {title: 'Some notes wait for the next update', text: last.problems.slice(0, 3).join('. ') + (last.problems.length > 3 ? ` and ${last.problems.length - 3} more.` : '.')};
 }
@@ -346,7 +350,7 @@ bus.onmessage = async ({data}) => {
     if (next) { const o = next; next = null; await tell('start', {options: o}); return; }
     good = await get('good') || null; S = (await get('settings')) || S; finished(data.last); await open();
     // An agent or a terminal opened this tab. It closes by itself when the student has nothing to do in it.
-    if (mine && data.last.asked === mine && data.last.ok && !data.last.scale) setTimeout(async () => { const t = await chrome.tabs.getCurrent(); if (t) await chrome.tabs.remove(t.id); }, 1500);
+    if (mine && data.last.asked === mine && (data.last.ok ? !data.last.scale : data.last.why === 'units')) setTimeout(async () => { const t = await chrome.tabs.getCurrent(); if (t) await chrome.tabs.remove(t.id); }, 1500);
     if (mine && data.last.asked === mine) mine = null;
   }
   if (data.kind === 'seen') await open();

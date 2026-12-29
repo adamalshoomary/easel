@@ -73,7 +73,7 @@ const answers = {
     await chrome.offscreen.closeDocument().catch(() => {});
     say({kind: 'finished', last});
     await chrome.action.setBadgeBackgroundColor({color: '#b5532e'});
-    await chrome.action.setBadgeText({text: last.ok ? '' : '!'});
+    await chrome.action.setBadgeText({text: last.ok || last.why === 'units' ? '' : '!'});
   },
 };
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
@@ -85,9 +85,10 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
 // An update starts by itself once a day, while Chrome is open.
 chrome.alarms.onAlarm.addListener(async (a) => {
   if (a.name !== AUTO) return;
-  const s = await get('settings'), last = await get('last');
-  // No connection: try again at the next alarm. Everything else waits for the next day.
-  const every = last && last.why === 'network' ? 25 : (s && s.everyMinutes) || 24 * 60;
-  if (!s || !s.auto || (last && Date.now() - last.at < every * 60000)) return;
+  const s = await get('settings'), last = await get('last'), offline = !!last && last.why === 'network';
+  // A day after the last update of every ticked unit. An update of some units, which an agent can ask for, does not count.
+  // No connection: try again at the next alarm.
+  const whole = await get('whole') ?? (last && !offline ? last.at : 0), day = (s && s.everyMinutes) || 24 * 60;
+  if (!s || !s.auto || Date.now() - whole < day * 60000 || (offline && Date.now() - last.at < 25 * 60000)) return;
   await start({auto: true});
 });

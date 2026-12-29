@@ -1,7 +1,7 @@
 // The note writer: easel.py in Python compiled to WebAssembly, on the student's folder.
 import {loadPyodide} from './pyodide/pyodide.mjs';
 import {Folder, putBlob} from './vfs.js';
-import {get, set} from './store.js';
+import {get, set, install} from './store.js';
 
 let py, g, notes, home;
 const t0 = performance.now(), marks = {};
@@ -42,7 +42,7 @@ const api = {
     for (const f of ['easel.py', 'glue.py']) FS.writeFile('/kit/scripts/' + f, await (await fetch(f)).text());
     py.runPython("import sys; sys.path.insert(0, '/kit/scripts'); import glue");
     g = py.globals.get('glue') || py.pyimport('glue');
-    const cfg = JSON.parse(g.begin(JSON.stringify({run, canvas, units, full, media, room, zones: zones()})));
+    const cfg = JSON.parse(g.begin(JSON.stringify({run, canvas, units, full, media, room, zones: zones(), install: await install()})));
     marks.ready = Math.round(performance.now() - t0);
     return {cfg, marks};
   },
@@ -94,7 +94,7 @@ const keep = (top) => async (moves) => {
 
 async function save(unit) {
   const {top} = JSON.parse(g.state(unit));
-  const r = top ? await notes.flush(top, {...JSON.parse(g.unfinished(unit)), keep: keep(top)}) : null;
+  const r = top ? await notes.flush(top, {...JSON.parse(g.unfinished(unit)), keep: keep(top), mark: await install()}) : null;
   if (r && !r.failed.length && !r.clash.length) g.settled(unit);
   await home.flush('');
   return r;

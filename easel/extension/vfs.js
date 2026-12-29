@@ -219,12 +219,13 @@ export class Folder {
 
   /**
    * Write what easel.py changed below `top`. Chrome can close at any point in here, so the order is fixed:
-   * 1. easel.py's own list of what it is about to write (`journal`), which its next run reads (Q38).
+   * 1. easel.py's own list of what it is about to write (`journal`), which its next run reads (Q38). With renames, `mark`
+   *    names this install in it: only this browser holds the texts that move, so nobody else may take over the unit.
    * 2. Renames. `keep` holds them until the end, so that `recover` can finish them.
    * 3. Files, then easel's reports, then notes, then the manifest.
    * 4. Deletions, and the list last. The manifest and the end of the list wait until every other file is in place.
    */
-  async flush(top, {journal = '', renames = [], keep = async () => {}} = {}) {
+  async flush(top, {journal = '', renames = [], keep = async () => {}, mark = ''} = {}) {
     const {files, dirs} = this.tree(top), under = (p) => !top || p === top || p.startsWith(top + '/');
     const out = {written: 0, same: 0, deleted: 0, bytes: 0, clash: [], failed: []};
     const list = top + '/.easel/unfinished.jsonl', name = (p) => p.toLowerCase();
@@ -263,8 +264,8 @@ export class Folder {
 
     for (const d of dirs) if (!this.dirs.has(d)) { await this.dir(d, true); this.dirs.add(d); }
     if (journal && todo.size) {
-      const f = await this.put(list, new Blob([journal]));
-      this.known.set(list, {blob: new Blob([journal]), size: f.size, time: f.lastModified});
+      const lines = new Blob([journal, moves.length && mark ? JSON.stringify({extension: mark}) + '\n' : '']), f = await this.put(list, lines);
+      this.known.set(list, {blob: lines, size: f.size, time: f.lastModified});
     }
     if (moves.length) {
       const was = (p) => { const k = this.known.get(p); return k ? {size: k.size, time: k.time} : null; };
