@@ -29,7 +29,10 @@ async function note(folder, name, words) {
 async function install() { let k = await get('install'); if (!k) await set('install', k = crypto.randomUUID()); return k; }
 /** An agent or a terminal asked for this update. It reads the answer from .easel/last-update.json. */
 export async function answer(folder, words) {
-  try { if (await allowed(folder)) await note(folder, 'last-update.json', {...words, install: await install()}); } catch { /* the page itself shows what is wrong */ }
+  // Windows refuses a write while the easel command reads the file, so a refused write gets more tries.
+  for (let i = 0; i < 5; i++) {
+    try { if (await allowed(folder)) await note(folder, 'last-update.json', {...words, install: await install()}); return; } catch { await new Promise(r => setTimeout(r, 150)); }
+  }
 }
 /** extension.json says that easel's extension keeps this folder, and for which units. A synced folder can have easel on
  *  several computers, so each install has a line of its own. `units` null: the student chose another folder. */

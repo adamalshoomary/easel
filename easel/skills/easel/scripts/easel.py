@@ -7090,14 +7090,16 @@ def extension_run(args, ask, root):
     except (OSError, subprocess.SubprocessError):
         return None
     t0, told, read, written = time.time(), set(), set(), set()
-    beat = (None, t0)
+    begun, beat = False, (None, t0)
     while True:
         time.sleep(0.4)
         now, a = time.time(), small_json(path)
         state = a.get("state") if a.get("id") == ref else None
+        begun = begun or bool(state)
         if state == "done":
             break
         if state == "waiting":
+            beat = (None, now)
             if "waiting" not in told:
                 told.add("waiting")
                 t0 = now
@@ -7105,7 +7107,7 @@ def extension_run(args, ask, root):
             if now - t0 > EXTENSION_SIGN_IN_S:
                 say("Nobody signed in to Canvas. Run easel again when you are at the computer.")
                 return 1
-        elif state == "running":
+        elif begun:        # running. A look while the browser writes the file finds no state, and the update still goes on.
             try:
                 stamp = path.stat().st_mtime_ns
             except OSError:

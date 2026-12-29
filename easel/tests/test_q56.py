@@ -54,7 +54,7 @@ class StartsTheExtension(unittest.TestCase):
             def write():
                 for pause, words in answers:
                     time.sleep(pause)
-                    (self.root / ".easel" / "last-update.json").write_text(json.dumps(dict(words, id=ref)), encoding="utf-8")
+                    (self.root / ".easel" / "last-update.json").write_text(words if isinstance(words, str) else json.dumps(dict(words, id=ref)), encoding="utf-8")
             threading.Thread(target=write, daemon=True).start()
         out = io.StringIO()
         with mock.patch.object(easel, "open_address", browser), contextlib.redirect_stdout(out):
@@ -88,6 +88,16 @@ class StartsTheExtension(unittest.TestCase):
         code, out = self.run_it([(0.9, done)])
         self.assertEqual(code, 0, out)
         self.assertIn("EXTENSION_STEP: Look at easel's page in Chrome.", out)
+
+    def test_a_look_while_the_browser_writes(self):
+        """The command can read the file in the moment that the browser writes it. That is no reason to start a second update."""
+        self.keep(mac={})
+        running, done = {"state": "running", "units": {"ABC101": "read"}}, {"state": "done", "ok": True, "summary": SUMMARY, "install": "mac"}
+        for first in (running, {"state": "waiting", "step": "Sign in to Canvas."}):
+            code, out = self.run_it([(0.1, first), (0.6, first), (0.6, ""), (0.6, '{"id": "'), (0.5, done)])
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("did not answer", out)
+            self.assertNotIn("Look at easel's page", out)
 
     def test_without_an_answer_easel_does_the_work(self):
         self.keep(mac={})

@@ -96,7 +96,7 @@ easel keeps its own Canvas sign-in in a browser profile on this computer. The fi
 
 ## Set up the extension
 
-1. Tell the user: "Open https://chromewebstore.google.com/detail/iaeenpkakfppecnkokmjdkapndnbeool in Chrome or Edge and add easel. On the page that opens, find your university and click Copy. When it asks for a folder, choose this one: <NOTES FOLDER>."
+1. Tell the user: "Open https://chromewebstore.google.com/detail/iaeenpkakfppecnkokmjdkapndnbeool in Chrome or Edge and add easel. On the page that opens, find your university and choose Allow. Then click **Choose a folder and copy**, and choose this folder: <NOTES FOLDER>."
 2. If you do not have the notes folder, ask the user which folder holds, or will hold, the unit folders.
 3. Ask the user with `AskUserQuestion` whether easel's page says that the notes are ready. Offer "Yes" and "Stop".
 4. If the user chooses "Yes", go back to step 2 with `--root "<NOTES FOLDER>"`. easel then starts the extension by itself.
