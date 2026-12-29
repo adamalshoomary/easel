@@ -94,7 +94,9 @@ function news(u) {
   if (first) return {side: first.replace('first run: ', '')};
   const lines = bits.filter(b => !/^(no changes on Canvas|average on marked work)/.test(b))
     .map(b => b.replace(/^changed: (.*)$/, '$1 changed').replace(/^marks released: /, 'New mark: ').replace(/^annotated feedback saved for /, 'New feedback: ').replace(/^updated: /, 'Updated: '));
-  return lines.length ? {side: 'Updated', line: lines.join('. ')} : {side: 'No change'};
+  if (lines.length) return {side: 'Updated', line: lines.join('. ')};
+  const days = u.news ? Math.round((new Date().setHours(0, 0, 0, 0) - new Date(u.news.at).setHours(0, 0, 0, 0)) / 864e5) : 7, past = days < 7 && news({ok: true, summary: u.news.summary}).line;
+  return {side: 'No change', line: past ? `${past} (${days < 1 ? 'earlier today' : days < 2 ? 'yesterday' : new Date(u.news.at).toLocaleDateString('en', {weekday: 'long'})})` : ''};
 }
 
 function row(c, code, name, chosen) {

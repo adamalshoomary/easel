@@ -206,6 +206,16 @@ class Extension(unittest.TestCase):
         self.assertIn(b"EDITED BY ME", got[WEEK2])
         self.assertEqual(got["mine.md"], b"my file")
 
+        # What was new stays on the page and in INDEX.md after an update that finds nothing (Q69).
+        row = "(()=>{const l=document.querySelector('#units li');return [l.querySelector('.side').textContent,(l.querySelector('small')||{}).textContent]})()"
+        side, new = L.js(self.page, row)
+        self.assertEqual((side, "Week 1 changed" in new), ("Updated", True), new)
+        self.update()
+        self.assertEqual(L.js(self.page, row), ["No change", new + " (earlier today)"])
+        got = self.notes()
+        last = got["INDEX.md"].split(b"## Last update")[1].decode("utf-8")
+        self.assertRegex(last, r"\n- \S+: no changes on Canvas\n- \S+: changed: Week 1")
+
         # Signed out of Canvas and of the university: the page asks, and every note stays.
         self.site.signed_in = False
         self.click("#copy")

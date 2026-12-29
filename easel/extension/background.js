@@ -65,8 +65,10 @@ const answers = {
   auto: async ({on}) => { if (on) await chrome.alarms.create(AUTO, {delayInMinutes: 1, periodInMinutes: 30}); else await chrome.alarms.clear(AUTO); return on; },
   finished: async ({last}) => {
     if (!last.why && last.units) {
-      const old = await get('good');
-      await set('good', last.scaled ? {...old, scale: false} : {at: last.at, first: !old, scale: last.scale, units: {...(old && old.units), ...Object.fromEntries(last.units.map(u => [u.code, u]))}});
+      const old = await get('good'), was = (old && old.units) || {};
+      // easel updates by itself every day. An update with nothing new keeps the last news of a unit, so the student still sees a new mark (Q69).
+      const told = (u) => ({...u, news: u.ok && !/^(no changes on Canvas$|first run)/m.test(u.summary || '') ? {at: last.at, summary: u.summary} : (was[u.code] || {}).news});
+      await set('good', last.scaled ? {...old, scale: false} : {at: last.at, first: !old, scale: last.scale, units: {...was, ...Object.fromEntries(last.units.map(u => [u.code, told(u)]))}});
     }
     await chrome.offscreen.closeDocument().catch(() => {});
     say({kind: 'finished', last});
