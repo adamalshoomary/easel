@@ -47,6 +47,24 @@ jobs:
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
           Set-ItemProperty -Path $key -Name LongPathsEnabled -Value 0
           if ((Get-ItemProperty -Path $key).LongPathsEnabled -ne 0) { throw 'Long paths are still on' }
+      # The easel command opens the extension in the student's everyday browser, closed or open. The test takes over the
+      # machine's own Chrome and Edge profiles, so it runs here only.
+      - name: Start the extension in the everyday Chrome and Edge
+        if: matrix.python == '3.12'
+        shell: bash
+        working-directory: easel/tests
+        env:
+          EASEL_EVERYDAY: "1"
+        run: |
+          run='python -m unittest -v test_everyday_browser'
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a dbus-run-session -- $run"; fi
+          $run
+          case "$RUNNER_OS" in
+            Windows) export EASEL_CHROME='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' ;;
+            macOS) export EASEL_CHROME='/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' ;;
+            Linux) export EASEL_CHROME="$(command -v microsoft-edge)" ;;
+          esac
+          $run
       - name: Run the tests
         if: runner.os != 'Linux'
         run: python -m unittest discover -s easel/tests -v
