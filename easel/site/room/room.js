@@ -77,8 +77,8 @@ async function open() {
 
   // ---- the words. They are real text in the page, drawn again here so that the light falls on them.
   const sheet = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c.getContext("2d"); }, words = sheet(2048, 1024), label = sheet(2048, 2048);
-  const name = $("name").textContent, tag = [...document.querySelectorAll("#tag span")].map((s) => s.textContent);
-  words.fillStyle = "#000"; words.font = `500 424px ${FACE}`; if ("letterSpacing" in words) words.letterSpacing = "-20px"; words.fillText(name, 14, 437); words.font = `400 115px ${FACE}`; if ("letterSpacing" in words) words.letterSpacing = "-1.4px"; tag.forEach((s, i) => words.fillText(s, 25, 669 + i * 143)); if (ask.has("bare")) words.clearRect(0, 0, 2048, 1024); put("tWords", words.canvas);
+  const wall = () => { words.clearRect(0, 0, 2048, 1024); words.fillStyle = "#000"; words.font = `500 424px ${FACE}`; if ("letterSpacing" in words) words.letterSpacing = "-20px"; words.fillText($("name").textContent, 14, 437); words.font = `400 115px ${FACE}`; if ("letterSpacing" in words) words.letterSpacing = "-1.4px"; [...document.querySelectorAll("#tag span")].forEach((s, i) => words.fillText(s.textContent, 25, 669 + i * 143)); if (ask.has("bare")) words.clearRect(0, 0, 2048, 1024); put("tWords", words.canvas); };
+  wall();
   let said = "", mark = "";
   const letter = () => { const c = label, s = 512; c.clearRect(0, 0, 2048, 2048); c.lineCap = c.lineJoin = "round"; const sp = (v) => { if ("letterSpacing" in c) c.letterSpacing = v + "px"; };
     c.fillStyle = c.strokeStyle = "#fff7f0"; c.font = `500 ${s * .46}px ${FACE}`; sp(-6); c.fillText($("install").dataset.label, s * .31, s * .5 + s * .163); c.lineWidth = s * .042; const ax = s * 3.33, ay = s * .5; c.beginPath(); c.moveTo(ax - s * .16, ay); c.lineTo(ax + s * .20, ay); c.moveTo(ax + s * .05, ay - s * .15); c.lineTo(ax + s * .20, ay); c.lineTo(ax + s * .05, ay + s * .15); c.stroke();
@@ -120,7 +120,7 @@ async function open() {
   view.addEventListener("click", (e) => { const n = square(e.clientX, e.clientY); if (n >= 0) { hot = over = n; tell(n); brush(n, now()); dirty = true; clearTimeout(held); if (e.pointerType === "touch") held = setTimeout(() => { over = hot = -1; dirty = true; }, 3000); } });
   const ins = $("install"); for (const [on, off] of [["pointerdown", "pointerup"], ["keydown", "keyup"]]) { ins.addEventListener(on, () => { pressed = true; dirty = true; }); addEventListener(off, () => { pressed = false; dirty = true; }); } addEventListener("pointercancel", () => { pressed = false; });
   ins.addEventListener("click", () => { const t = now(); TODO.forEach((n, i) => { if (start[n] > t) { start[n] = still() ? 0 : t + i * .07; long[n] = .4; } }); });
-  addEventListener("easel:said", (e) => { said = e.detail; letter(); dirty = true; });
+  addEventListener("easel:said", (e) => { said = e.detail; letter(); dirty = true; }); addEventListener("easel:wall", () => { wall(); dirty = true; });
 
   // ---- run. If the machine is slow, draw fewer dots and keep it smooth.
   let on = false, last = 0, slow = 0, seen = 0; const loop = (n) => { if (!on) return; if (document.hidden) { on = false; return; } const d = n - last; last = n; if (d < 200 && now() > 1) { seen++; slow += d > 24 ? 1 : 0; if (seen > 90) { if (slow > 40 && scale > .5) { scale *= .8; lay(); } seen = slow = 0; } } if (still()) { if (dirty || lift > .01 || press > .01) { dirty = false; draw(); } } else draw(); requestAnimationFrame(loop); };

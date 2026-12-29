@@ -59,8 +59,7 @@
 </main>
 
 <nav aria-label="Install easel">
-  <!-- The way in. When easel is in Google's store, put its store address here. Nothing else changes. -->
-  <a id="install" data-label="Install" href="https://github.com/adamalshoomary/easel#install">Install easel</a>
+  <a id="install" data-label="Install" href="https://chromewebstore.google.com/detail/iaeenpkakfppecnkokmjdkapndnbeool">Install easel</a>
   <button id="copy" type="button" data-label="Command">Copy the install command</button>
   <a id="github" data-label="GitHub" href="https://github.com/adamalshoomary/easel">easel on GitHub</a>
 </nav>
@@ -68,12 +67,24 @@
 <p class="sr" id="say" role="status" aria-live="polite"></p>
 
 <script>
-  // The command for this computer's system, copied by the small word beside GitHub.
   (function () {
     var win = /Win/.test(navigator.platform || navigator.userAgent), line = document.getElementById("line"), say = document.getElementById("say"), timer;
+    var tell = function (text) { say.textContent = text; dispatchEvent(new CustomEvent("easel:said", { detail: text })); clearTimeout(timer); timer = setTimeout(function () { say.textContent = ""; dispatchEvent(new CustomEvent("easel:said", { detail: "" })); }, 4000); };
+
+    // Google's store installs easel in Chrome, Edge and the browsers made from them, on a computer. For every other visitor,
+    // the words on the wall say where to go, and then change back.
+    var brands = navigator.userAgentData, agent = navigator.userAgent, hand = brands ? brands.mobile : /Mobi|Android|iPhone|iPad/.test(agent) || (/Mac/.test(agent) && navigator.maxTouchPoints > 1);
+    var tag = document.querySelectorAll("#tag span"), first = [tag[0].textContent, tag[1].textContent], back;
+    var wall = function (two) { tag[0].textContent = two[0]; tag[1].textContent = two[1]; dispatchEvent(new CustomEvent("easel:wall")); };
+    document.getElementById("install").addEventListener("click", function (e) {
+      if (!hand && (brands || /Chrome\//.test(agent))) return;
+      var two = hand ? ["Open this page on", "a computer."] : ["Open this page in", "Chrome or Edge."];
+      e.preventDefault(); wall(two); say.textContent = two.join(" "); clearTimeout(back); back = setTimeout(function () { wall(first); say.textContent = ""; }, 9000);
+    });
+
+    // The command for this computer's system, copied by the small word beside GitHub.
     if (win) line.textContent = "irm https://github.com/adamalshoomary/easel/releases/latest/download/install.ps1 | iex";
     document.getElementById("copy").addEventListener("click", function () {
-      var tell = function (text) { say.textContent = text; dispatchEvent(new CustomEvent("easel:said", { detail: text })); clearTimeout(timer); timer = setTimeout(function () { say.textContent = ""; dispatchEvent(new CustomEvent("easel:said", { detail: "" })); }, 4000); };
       var place = win ? "PowerShell" : "Terminal";
       navigator.clipboard.writeText(line.textContent).then(function () { tell("Copied. Paste in " + place + "."); }, function () { tell("Copy failed. See GitHub."); });
     });
