@@ -392,8 +392,9 @@ class Notes(unittest.TestCase):
         w = T / "1 Course Info" / "02 Assessment information.md"
         if not w.exists():
             w = next((T / "2 Assessments").glob("*Assessment information.md"))
-        edited = w.read_text(encoding="utf-8").replace("Weights are on the Grades tab.", "Gen AI is allowed in Assignment 2 (email from the coordinator).")
+        edited = w.read_text(encoding="utf-8").replace("Weights are on the Grades tab.", "Gen AI is allowed in Assignment 2 (email from the coordinator). [plan](gone.pdf)")
         w.write_text(edited, encoding="utf-8")
+        (T / "2 Assessments" / "My plan.md").write_text("See [the brief](old/brief.pdf).", encoding="utf-8")
         b = make_bundle()
         b["modules"][2]["items"][0]["body_md"] = "Weights changed on Canvas."
         u = run_unit(b, self.root)
@@ -408,7 +409,15 @@ class Notes(unittest.TestCase):
                 @staticmethod
                 def status():
                     return {}
-        self.assertNotIn("edit", easel.summary_text(Srv, 10).lower())
+        said = easel.summary_text(Srv, 10).lower()
+        self.assertNotIn("edit", said)
+        self.assertEqual(u.checks["links_bad"], 2, u.report)
+        self.assertNotIn("broken", said, "the student owns the notes that hold these links")
+        linked = next(p for p in (T / "Files").rglob("*") if p.is_file() and easel.urllib.parse.quote(p.name) in "".join(n.read_text(encoding="utf-8") for n in (T / "3 Weeks").glob("*.md")))
+        linked.rename(linked.with_name("moved"))
+        easel.full_report(u, {})
+        self.assertIn("broken link(s)", easel.summary_text(Srv, 10), "a note of easel's own lost its file")
+        linked.with_name("moved").rename(linked)
         u2 = run_unit(b, self.root, reset_edited=True)
         self.assertIn("Weights changed on Canvas.", w.read_text(encoding="utf-8"))
         self.assertTrue(list((T / ".easel" / "backups").rglob(w.name)))

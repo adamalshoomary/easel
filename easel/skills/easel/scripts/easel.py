@@ -2767,7 +2767,7 @@ def check_links(T: Path):
                     refs.add(p)
                 else:
                     bad += 1
-                    broken.append(f"{md.name} -> {u}")
+                    broken.append(f"{md.relative_to(T).as_posix()} -> {u}")
     orphans = [f.relative_to(T).as_posix() for f in (T / "Files").rglob("*")
                if f.is_file() and f.name != ".DS_Store" and f.resolve() not in refs] if (T / "Files").is_dir() else []
     return ok, bad, broken, leftovers, orphans
@@ -3625,7 +3625,11 @@ def full_report(unit, changes):
     after = snapshot(user_paths(T, P))
     before = unit.before
     changed_user = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-    unit.checks = {"links_ok": ok, "links_bad": bad, "leftovers": len(leftovers), "user_changed": len(changed_user), "orphans": len(orphans),
+    # The student owns a note that they wrote or changed. Its links stand in this report, and the chat says nothing about them.
+    theirs = {p.relative_to(T).as_posix() for p in P.user_notes}
+    kept = {name for x in (unit.result, unit.result.get("transcripts") or {}, unit.result.get("texts") or {}) for name in x.get("edited") or []}
+    ours = [x for x in (line.split(" -> ")[0] for line in broken) if x not in theirs and x.rsplit("/", 1)[-1] not in kept]
+    unit.checks = {"links_ok": ok, "links_bad": bad, "links_ours": len(ours), "leftovers": len(leftovers), "user_changed": len(changed_user), "orphans": len(orphans),
                    "personal_changed": len(unit.result.get("personal_changed") or [])}
     acts = {}
     for p in P.fplan.values():
@@ -4741,8 +4745,8 @@ def summary_text(srv, elapsed):
                 lines.append("  " + u.coverage_line)
             # A note the student edited stays as they left it, and the chat says nothing about it (owner's rule, 2026-10-07):
             # students update notes by hand when their university changes its rules, such as when Gen AI is allowed.
-            if getattr(u, "checks", {}).get("links_bad"):
-                needs.append(f"{u.code}: {u.checks['links_bad']} broken link(s), see .easel/report.txt")
+            if getattr(u, "checks", {}).get("links_ours"):
+                needs.append(f"{u.code}: {u.checks['links_ours']} broken link(s), see .easel/report.txt")
             if getattr(u, "checks", {}).get("user_changed"):
                 needs.append(f"{u.code}: {u.checks['user_changed']} of your own files changed during the run, see .easel/report.txt")
             if u.incomplete:
