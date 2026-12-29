@@ -121,6 +121,19 @@ class Extension(unittest.TestCase):
             time.sleep(.1)
         self.fail(f"the page shows {self.view()!r}, not {part!r}: " + str(self.lab.js(self.page, "document.body.innerText"))[:800])
 
+    def reload(self):
+        """Load the page again and wait for the new one. The old one still answers for a moment."""
+        self.lab.js(self.page, "window.before=true;setTimeout(()=>location.reload(),0);1")
+        end = time.time() + 30
+        while time.time() < end:
+            try:
+                if not self.lab.js(self.page, "!!window.before"):
+                    return self.until("ready", 30)
+            except RuntimeError:
+                pass            # the page is loading
+            time.sleep(.05)
+        self.fail("the page did not load again")
+
     def click(self, sel):
         self.assertTrue(self.lab.js(self.page, "(()=>{const b=document.querySelector(%s);if(!b||b.disabled||!b.offsetParent)return false;b.click();return true})()" % json.dumps(sel), gesture=True), f"{sel} cannot be clicked")
 
@@ -328,8 +341,7 @@ class Extension(unittest.TestCase):
 
         # Another folder: the old one no longer says that easel keeps it.
         self.page = p
-        L.js(p, "location.reload()")
-        self.until("ready", 30)
+        self.reload()
         L.js(p, "window.showDirectoryPicker=async()=>(await navigator.storage.getDirectory()).getDirectoryHandle('New notes',{create:true})")
         self.click("#change")
         end = time.time() + 10
