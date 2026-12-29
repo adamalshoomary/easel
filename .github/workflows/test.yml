@@ -47,9 +47,9 @@ jobs:
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
           Set-ItemProperty -Path $key -Name LongPathsEnabled -Value 0
           if ((Get-ItemProperty -Path $key).LongPathsEnabled -ne 0) { throw 'Long paths are still on' }
-      # The easel command opens the extension in the student's everyday browser, closed or open. The test takes over the
-      # machine's own Chrome and Edge profiles, so it runs here only.
-      - name: Start the extension in the everyday Chrome and Edge
+      # The easel command opens the extension in the student's everyday browser, closed or open. The test closes and opens
+      # the machine's own Chrome and Edge, so it runs here only.
+      - name: Open the everyday Chrome and Edge
         if: matrix.python == '3.12'
         shell: bash
         working-directory: easel/tests
