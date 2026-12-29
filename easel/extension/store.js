@@ -32,9 +32,12 @@ async function read(folder, name) { try { return JSON.parse(await (await (await 
 export async function install() { let k = await get('install'); if (!k) await set('install', k = crypto.randomUUID()); return k; }
 /** What easel is doing in this folder. The easel command reads it, to follow an update that it asked for, and to stay out of the way of any other. */
 export async function answer(folder, words) {
+  // The next update can start before the command has read its answer, so the last three answers stay in the file.
+  let done = (await get('answers')) || {};
+  if (words.id && words.state === 'done') await set('answers', done = Object.fromEntries([...Object.entries(done).filter(([k]) => k !== words.id).slice(-2), [words.id, words]]));
   // Windows refuses a write while the easel command reads the file, so a refused write gets more tries.
   for (let i = 0; i < 5; i++) {
-    try { if (await allowed(folder)) await note(folder, 'last-update.json', {...words, at: Date.now(), install: await install()}); return; } catch { await new Promise(r => setTimeout(r, 150)); }
+    try { if (await allowed(folder)) await note(folder, 'last-update.json', {...words, at: Date.now(), install: await install(), done}); return; } catch { await new Promise(r => setTimeout(r, 150)); }
   }
 }
 /** The easel command is updating this folder itself, and says so every 4 seconds. Two updates at once would mix their notes. */

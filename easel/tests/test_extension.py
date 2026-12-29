@@ -266,6 +266,10 @@ class Extension(unittest.TestCase):
             if L.wait(p)[0] == "last":
                 break
             L.js(p, "chrome.runtime.sendMessage({to:'background',name:'finished',last:{ok:false,why:'stopped',at:0}}).then(()=>1)")
+            # The texts of notes that change names wait in this browser. The folder says so, and the command keeps out of the unit.
+            list_ = L.pull(p, "Uni notes").get(U + ".easel/unfinished.jsonl", b"").decode("utf-8")
+            if L.get(p, "moves") and list_:
+                self.assertEqual(json.loads(list_.strip().split("\n")[-1]), {"extension": L.get(p, "install")})
             L.put(p, stopAt=0)
             with self.subTest(change=at):
                 self.assertTrue(L.go(p)["ok"])
@@ -349,6 +353,9 @@ class Extension(unittest.TestCase):
         L.js(L.attach(tab), "document.dispatchEvent(new Event('visibilitychange'));1")
         self.assertTrue(self.answer(p, "three", "done")[0]["ok"])
 
+        # The next update can start before the command has read its answer: the last three stay in the file.
+        self.assertEqual([(k, v["ok"]) for k, v in self.small(p, "last-update.json")["done"].items()], [("one", True), ("two", True), ("three", True)])
+
         # Another folder: the old one no longer says that easel keeps it.
         self.page = p
         self.reload()
@@ -360,6 +367,79 @@ class Extension(unittest.TestCase):
         self.assertEqual(self.small(p, "extension.json")["installs"], {})
         self.update()
         self.assertEqual(list(self.small(p, "extension.json", "New notes")["installs"]), [me])
+
+    def write(self, p, name, words, folder="Uni notes"):
+        """What the easel command leaves in .easel in the notes folder."""
+        self.lab.js(p, "(async()=>{const r=await navigator.storage.getDirectory(),d=await (await r.getDirectoryHandle(%s,{create:true})).getDirectoryHandle('.easel',{create:true}),w=await (await d.getFileHandle(%s,{create:true})).createWritable();await w.write(%s);await w.close()})()"
+                    % (json.dumps(folder), json.dumps(name), words))
+
+    def asked(self):
+        """The requests to Canvas for a unit's own data."""
+        return sum(1 for _, x in self.site.requests if f"/courses/{fake_canvas.CID}/assignment_groups" in x)
+
+    def test_one_update_at_a_time(self):
+        """The easel command updates the folder itself. The extension waits for it, and a word that is old stops nobody."""
+        L = self.begin()
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        self.assertTrue(L.go(p)["ok"])
+        n, word = self.asked(), "JSON.stringify({at:Date.now()})"
+        self.write(p, "command.json", word)
+        L.start(p)
+        for _ in range(4):
+            time.sleep(1)
+            self.write(p, "command.json", word)
+        self.assertEqual(self.asked(), n, "easel reads nothing while the command is at work")
+        self.assertEqual(self.small(p, "last-update.json")["state"], "running", "and the command hears that easel waits")
+        self.write(p, "command.json", "JSON.stringify({at:Date.now()-60000})")
+        self.assertTrue(L.wait(p)[1]["ok"])
+        self.assertGreater(self.asked(), n)
+        self.assertEqual((self.small(p, "last-update.json")["state"], self.small(p, "last-update.json")["id"]), ("done", None))
+
+    def test_the_daily_update_after_an_update_of_one_unit(self):
+        """An agent asks for one unit of two. The next daily update still comes a day after the last one of both."""
+        L = self.begin()
+        p = L.page()
+        old = {"code": "OLD200", "course_id": 5, "name": "Old Unit"}
+        L.setup(p, self.site.origin, folder="Uni notes", units=lab.UNITS + [old], auto=True)
+        L.go(p)
+        day = L.get(p, "whole")
+        self.assertTrue(day)
+        time.sleep(.05)
+        L.go(p, only=["EAS101"])
+        self.assertEqual(L.get(p, "whole"), day)
+        alarm = "chrome.alarms.onAlarm.dispatch({name:'easel-auto'});1"
+        L.js(L.sw(), alarm)
+        time.sleep(1.5)
+        self.assertFalse(L.running(p), "a day has not passed")
+        L.put(p, last=None, whole=int((time.time() - 25 * 3600) * 1000))
+        L.js(L.sw(), alarm)
+        self.assertTrue(L.wait(p)[1]["auto"])
+        self.assertGreater(L.get(p, "whole"), day)
+
+        # A unit that the student unticked: the command hears it, and the tab closes by itself.
+        tab = self.ask("gone", "&units=NEW300")
+        a = self.answer(p, "gone", "done")[0]
+        self.assertEqual((a["ok"], a["why"], a["summary"]), (False, "units", "NEW300"))
+        end = time.time() + 10
+        while any(x["targetId"] == tab for x in L.pages()) and time.time() < end:
+            time.sleep(.1)
+        self.assertFalse(any(x["targetId"] == tab for x in L.pages()))
+
+    def test_canvas_that_never_answers(self):
+        L = self.begin(stuck=18000)
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        self.assertTrue(L.go(p)["ok"])
+        self.site.hold(f"/api/v1/courses/{fake_canvas.CID}/assignment_groups")
+        L.start(p)
+        self.assertTrue(self.site.held.wait(30))
+        self.assertEqual(L.wait(p, 60)[1]["why"], "network")
+        self.assertFalse(L.running(p), "the next update can start")
+        self.site.release()
+        self.site.close()                                  # no connection at all
+        self.ask("offline", "&units=EAS101")
+        self.assertEqual(self.answer(p, "offline", "done")[0]["why"], "network")
 
     # ---- Windows
     def long_names(self):

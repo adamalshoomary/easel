@@ -193,6 +193,7 @@ async function draw() {
   if (!all) await tickPresent();
   drawReady();
   toolbarHint();
+  if (asked && Date.now() - asked.at > 10 * 60000) asked = null;          // nobody waits for it any more
   if (asked) await begin();
 }
 
@@ -360,7 +361,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && !$
 const ask = new URLSearchParams(location.hash.slice(1));
 if (ask.has('update')) {
   const only = (ask.get('units') || '').toUpperCase().split(',').filter(Boolean);
-  asked = {id: ask.get('update'), options: {...(ask.has('full') && {full: true}), ...(only.length && {only})}};
+  asked = {id: ask.get('update'), at: Date.now(), options: {...(ask.has('full') && {full: true}), ...(only.length && {only})}};
   history.replaceState(null, '', location.pathname);            // a reload must not start another one
 }
 finished(await get('last'));

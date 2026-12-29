@@ -7222,6 +7222,9 @@ def extension_ask(args, ask, root, codes, install, line, exe):
     while True:
         time.sleep(0.4)
         now, a = time.time(), small_json(path)
+        mine = (a.get("done") or {}).get(ref)          # another update can be on by now, and this answer stays beside it
+        if isinstance(mine, dict):
+            a = dict(mine, install=a.get("install"))
         state = a.get("state") if a.get("id") == ref else None
         begun = begun or bool(state)
         if state == "done":
@@ -7311,8 +7314,8 @@ def claim_folder(root):
     def beat():
         try:
             write_text(d / "command.json", json.dumps({"at": int(time.time() * 1000)}))
-        except OSError:
-            pass
+        except Exception:
+            pass               # the browser can hold the file for a moment, and the next word comes in 4 seconds
 
     def leave():
         try:

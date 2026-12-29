@@ -20,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from datetime import timedelta, timezone
@@ -396,6 +397,8 @@ class Notes(unittest.TestCase):
         edited = w.read_text(encoding="utf-8").replace("Weights are on the Grades tab.", "Gen AI is allowed in Assignment 2 (email from the coordinator). [plan](gone.pdf)")
         w.write_text(edited, encoding="utf-8")
         (T / "2 Assessments" / "My plan.md").write_text("See [the brief](old/brief.pdf).", encoding="utf-8")
+        week = next((T / "3 Weeks").glob("*.md"))
+        week.write_text(week.read_text(encoding="utf-8") + "\n[my summary](lost.md)\n", encoding="utf-8")
         b = make_bundle()
         b["modules"][2]["items"][0]["body_md"] = "Weights changed on Canvas."
         u = run_unit(b, self.root)
@@ -412,7 +415,7 @@ class Notes(unittest.TestCase):
                     return {}
         said = easel.summary_text(Srv, 10).lower()
         self.assertNotIn("edit", said)
-        self.assertEqual(u.checks["links_bad"], 2, u.report)
+        self.assertEqual(u.checks["links_bad"], 3, u.report)
         self.assertNotIn("broken", said, "the student owns the notes that hold these links")
         linked = next(p for p in (T / "Files").rglob("*") if p.is_file() and easel.urllib.parse.quote(p.name) in "".join(n.read_text(encoding="utf-8") for n in (T / "3 Weeks").glob("*.md")))
         linked.rename(linked.with_name("moved"))
@@ -1507,6 +1510,9 @@ class ShortBreaks(unittest.TestCase):
         for fid in need:
             self.assertEqual(self.ask("POST", f"/file?unit=ABC101&id={fid}", PDF if fid == "601" else b"x" * 10)["status"], 200)
         self.assertEqual(self.u.received["601"].read_bytes(), PDF)
+        with mock.patch.object(easel, "replace_file", side_effect=easel.replace_file) as held:       # antivirus can hold a new file for a moment
+            self.ask("POST", "/file?unit=ABC101&id=601", PDF)
+        self.assertEqual(held.call_count, 1)
         with mock.patch.object(easel, "finalize", wraps=easel.finalize) as once:
             for _ in range(2):
                 self.assertEqual(self.ask("POST", "/done?unit=ABC101", b"{}")["status"], 200)
@@ -3681,6 +3687,24 @@ class LastUpdate(unittest.TestCase):
         del m["news"]
         f.write_text(json.dumps(m), encoding="utf-8")
         self.assertEqual(lines(c), ["no changes on Canvas", "1 new announcement"])
+
+    def test_the_same_news_stands_once(self):
+        """A folder from 5.1.4, in a run that also saves marked feedback, so the index is written twice."""
+        f = self.T / ".easel" / "manifest.json"
+        m = json.loads(f.read_text(encoding="utf-8"))
+        del m["news"]
+        f.write_text(json.dumps(m), encoding="utf-8")
+        self.feedback()
+        self.assertEqual(self.last().count("annotated feedback saved"), 1, self.last())
+
+    def test_incomplete_is_no_news(self):
+        a = make_bundle()
+        a["announcements"].append(dict(a["announcements"][0], id=990, title="Exam room"))
+        with unittest.mock.patch.object(easel, "summary_for", side_effect=lambda u, c: ["ABC101: x.", "INCOMPLETE, Canvas did not answer everything: pages; files", "1 new announcement", "average on marked work 80%"]):
+            run_unit(a, self.root)
+        self.assertIn("INCOMPLETE", self.last())
+        run_unit(a, self.root)
+        self.assertEqual([x.split(": ", 1)[1] for x in self.last().split("\n")], ["no changes on Canvas", "1 new announcement"])
 
     def test_a_real_edit_stays(self):
         text = self.index.read_text(encoding="utf-8")

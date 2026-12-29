@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -197,6 +198,32 @@ class StoppedRun(unittest.TestCase):
                 self.assertIn("Mine, week one.", (T / "3 Weeks" / ONE).read_text(encoding="utf-8"))
                 self.assertIn("Version 3.", (T / "3 Weeks" / TWO).read_text(encoding="utf-8"))
                 self.assertIn("The tutor said 900 words.", next((T / "2 Assessments").glob("Assignment 1*.md")).read_text(encoding="utf-8"))
+
+    def test_a_stop_in_the_browser_waits_for_the_browser(self):
+        """The extension keeps the texts of notes that change names in Chrome's own storage. The command cannot see them,
+        and one of them was lost when it took over the unit."""
+        root, late = self.top / "browser", self.top / "late"
+        shutil.copytree(self.used_folder(), root)
+        self.assertTrue(stopped_run(root, 2, 30, True))
+        T = next(root.glob("ABC101*"))
+        with open(T / ".easel" / "unfinished.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"extension": "mac"}) + "\n")
+        shutil.copytree(root, late)
+        files = lambda: {x.relative_to(T).as_posix(): x.read_bytes() for x in T.rglob("*") if x.is_file()}
+        before = files()
+        for install in (None, "pc"):                       # the command, and easel in another browser
+            with mock.patch.object(easel, "INSTALL", install), self.assertRaises(easel.StoppedInBrowser) as e:
+                run(root, 3)
+            self.assertIn("click Update now", str(e.exception))
+            self.assertEqual(files(), before, "nothing changes in the unit")
+        with mock.patch.object(easel, "INSTALL", "mac"):
+            run(root, 3)
+        self.assertFalse((T / ".easel" / "unfinished.jsonl").exists())
+        # After a week, that browser is not coming back.
+        old = next(late.glob("ABC101*")) / ".easel" / "unfinished.jsonl"
+        os.utime(old, (time.time() - 8 * 86400,) * 2)
+        run(late, 3)
+        self.assertFalse(old.exists())
 
     def test_a_stop_while_a_marked_pdf_is_written(self):
         """The PDF went straight to its final name. Half a PDF then stayed there, and the next run saved a second one."""
