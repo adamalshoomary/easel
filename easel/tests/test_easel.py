@@ -3171,6 +3171,21 @@ class Sandbox(unittest.TestCase):
         r = self.helper("version", home=home, CODEX_SANDBOX="seatbelt")
         self.assertEqual(r.stdout.strip(), easel.VERSION)
 
+    @unittest.skipUnless(sys.platform == "darwin", "a sandbox of macOS")
+    def test_a_sandbox_with_no_name(self):
+        """Antigravity CLI 1.6 runs commands in a sandbox by default and sets no variable for it. easel then waited two
+        minutes for a browser that it could not reach, and asked for a sign-in."""
+        home = self.tmp / "home"
+        env = {k: v for k, v in os.environ.items() if k not in easel.AGENT_ENV and not k.startswith("EASEL_")}
+        env.update(EASEL_HOME=str(home), EASEL_NO_UPDATE="1", EASEL_CHROME=str(self.tmp / "no-chrome"))
+        run = [sys.executable, str(SCRIPTS / "easel.py"), "IFB101", "--canvas", "https://canvas.example.edu", "--root", str(self.tmp)]
+        for cage, agent, want in ((["sandbox-exec", "-p", "(version 1)(allow default)"], {"ANTIGRAVITY_AGENT": "1"}, True), ([], {"ANTIGRAVITY_AGENT": "1"}, False)):
+            r = subprocess.run(cage + run, env=dict(env, **agent), capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, cwd=str(self.tmp))
+            self.assertEqual(r.stdout.startswith("SANDBOXED: the agent ran easel inside its sandbox."), want, r.stdout + r.stderr)
+            if want:
+                self.assertEqual(r.returncode, 2)
+                self.assertFalse(home.exists())
+
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "folder modes do not stop this user")
     def test_a_refused_write_names_the_folder_with_no_traceback(self):
         # Another agent's sandbox refuses a write with no variable that names it.

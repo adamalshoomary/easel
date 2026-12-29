@@ -6024,8 +6024,21 @@ def interactive(args):
 
 
 # Q31: Codex runs an agent's commands in a sandbox unless the student gives it full access. The sandbox blocks the
-# network and Chrome, and refuses writes outside the agent's folder. Codex sets CODEX_SANDBOX only inside the sandbox.
-SANDBOX_ENV = ("CODEX_SANDBOX",)
+# network and Chrome, and refuses writes outside the agent's folder. Codex and Claude Code set a variable only inside
+# the sandbox. Antigravity CLI sets none, and macOS itself says which programs are in one.
+SANDBOX_ENV = ("CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "SANDBOX_RUNTIME")
+
+
+def in_sandbox():
+    if any(os.environ.get(k) for k in SANDBOX_ENV):
+        return True
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        return ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib").sandbox_check(os.getpid(), None, 0) == 1
+    except (OSError, AttributeError):
+        return False
 
 
 def sandboxed(why, read_nothing=True):
@@ -7433,7 +7446,7 @@ def main():
         argv = ["run"] + argv
         sys.argv[1:] = argv          # a copy that starts again after an update gets the same command
     a = ap.parse_args(argv)
-    if a.cmd in ("run", "start", "signin", "bookmark") and not interactive(a) and any(os.environ.get(k) for k in SANDBOX_ENV):
+    if a.cmd in ("run", "start", "signin", "bookmark") and not interactive(a) and in_sandbox():
         say(sandboxed("the agent ran easel inside its sandbox."))
         sys.exit(2)
     if a.cmd in ("run", "start", "signin", "bookmark", "version"):
