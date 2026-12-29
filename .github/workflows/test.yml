@@ -56,15 +56,31 @@ jobs:
         env:
           EASEL_EVERYDAY: "1"
         run: |
-          run='python -m unittest -v test_everyday_browser'
-          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a dbus-run-session -- $run"; fi
-          $run
+          # A student who is logged in has an open password store, and the browser keeps its key there.
+          if [ "$RUNNER_OS" = macOS ]; then
+            security create-keychain -p easel easel.keychain && security set-keychain-settings easel.keychain
+            security unlock-keychain -p easel easel.keychain && security default-keychain -s easel.keychain
+          fi
+          run() {
+            if [ "$RUNNER_OS" = Linux ]; then
+              xvfb-run -a dbus-run-session -- bash -c 'echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && python -m unittest -v test_everyday_browser'
+            else python -m unittest -v test_everyday_browser; fi
+          }
+          run
           case "$RUNNER_OS" in
             Windows) export EASEL_CHROME='C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' ;;
             macOS) export EASEL_CHROME='/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' ;;
             Linux) export EASEL_CHROME="$(command -v microsoft-edge)" ;;
           esac
-          $run
+          run
+      - name: Keep a picture of the screen when that fails
+        if: failure() && runner.os == 'macOS'
+        run: screencapture -x "$RUNNER_TEMP/screen.png"
+      - uses: actions/upload-artifact@v4
+        if: failure() && runner.os == 'macOS'
+        with:
+          name: screen-${{ matrix.python }}
+          path: ${{ runner.temp }}/screen.png
       - name: Run the tests
         if: runner.os != 'Linux'
         run: python -m unittest discover -s easel/tests -v
