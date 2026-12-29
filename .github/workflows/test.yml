@@ -56,11 +56,8 @@ jobs:
         env:
           EASEL_EVERYDAY: "1"
         run: |
-          # A student who is logged in has an open password store, and the browser keeps its key there.
-          if [ "$RUNNER_OS" = macOS ]; then
-            security create-keychain -p easel easel.keychain && security set-keychain-settings easel.keychain
-            security unlock-keychain -p easel easel.keychain && security default-keychain -s easel.keychain
-          fi
+          # macOS asks once before it opens an app from the internet. A student has answered that long ago.
+          if [ "$RUNNER_OS" = macOS ]; then sudo xattr -dr com.apple.quarantine "/Applications/Google Chrome.app" "/Applications/Microsoft Edge.app" || true; fi
           run() {
             if [ "$RUNNER_OS" = Linux ]; then
               xvfb-run -a dbus-run-session -- bash -c 'echo -n easel | gnome-keyring-daemon --unlock --components=secrets > /dev/null && python -m unittest -v test_everyday_browser'
