@@ -6,6 +6,7 @@ import atexit
 import base64
 import copy
 import html
+import io
 import json
 import os
 import re
@@ -1466,6 +1467,52 @@ class Server(unittest.TestCase):
         finally:
             proc.wait(timeout=30) if proc.poll() is None else None
             shutil.rmtree(root, ignore_errors=True)
+
+
+class ShortBreaks(unittest.TestCase):
+    """A short break in the network fails every request of that moment. The page then sends its message again, and easel
+    may have the first one already."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="easel-breaks-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.u = easel.Unit("ABC101", None, self.root)
+        easel.set_origin(ORIGIN, [self.u])
+        self.S = easel.Server([self.u], 0, easel.Run("breaks-" + os.urandom(3).hex()))
+
+    def ask(self, method, path, body=b"", length=None):
+        H = self.S.handler()
+        h = H.__new__(H)
+        h.path, h.rfile, got = path + ("&" if "?" in path else "?") + "run=" + self.S.run.id, io.BytesIO(body), {}
+        h.headers = {"Origin": easel.ORIGIN, "Content-Length": str(len(body) if length is None else length)}
+        h.reply = lambda code, body=b"", ctype="text/plain": got.update(status=code, body=body if isinstance(body, str) else body.decode("utf-8"))
+        getattr(h, "do_" + method)()
+        return got
+
+    def test_the_script_comes_again(self):
+        first = self.ask("GET", "/scrape.js")["body"]
+        self.assertIn("__EASEL_RUN", first)
+        self.assertIn("already running", self.ask("GET", "/scrape.js")["body"])
+        self.assertEqual(self.ask("GET", "/scrape.js?again=2")["body"], first)
+
+    def test_a_message_that_comes_twice(self):
+        from unittest import mock
+        data = json.dumps(make_bundle()).encode()
+        first = self.ask("POST", "/bundle?unit=ABC101", data)
+        plan, need = self.u.plan, json.loads(first["body"])["need"]
+        self.assertEqual((self.ask("POST", "/bundle?unit=ABC101", data), self.u.plan), (first, plan))
+        self.assertIn("601", need)
+        self.assertEqual(self.ask("POST", "/file?unit=ABC101&id=601", PDF[:9], len(PDF)), {}, "the connection broke in the middle of the file")
+        self.assertEqual((self.u.received, [p for p in self.u.staging.iterdir()]), ({}, []), "half a file is no file")
+        for fid in need:
+            self.assertEqual(self.ask("POST", f"/file?unit=ABC101&id={fid}", PDF if fid == "601" else b"x" * 10)["status"], 200)
+        self.assertEqual(self.u.received["601"].read_bytes(), PDF)
+        with mock.patch.object(easel, "finalize", wraps=easel.finalize) as once:
+            for _ in range(2):
+                self.assertEqual(self.ask("POST", "/done?unit=ABC101", b"{}")["status"], 200)
+        self.assertEqual(once.call_count, 1)
+        self.assertTrue(self.u.done, self.u.error)
+        self.assertIn("first run", self.u.summary)
 
 
 def serve_once(home, root, bundle, blobs=None):

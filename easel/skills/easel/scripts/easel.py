@@ -794,6 +794,8 @@ class Unit:
         self.full_asked = False
         self._last = None
         self._last_read = False
+        self.turn = threading.Lock()   # one message about this unit at a time: the page repeats one whose answer got lost
+        self.answer = None             # what easel said to this unit's Canvas data
 
     @property
     def staging(self):
@@ -4628,7 +4630,7 @@ class Server:
                     # The run id comes from the loader or the bookmark. A request for another run gets nothing (Q8 t4).
                     if q.get("run") != S.run.id:
                         return self.reply(404, "not this run")
-                    if S.connected:
+                    if S.connected and not q.get("again"):       # `again`: the loader asked before, and no script came
                         return self.reply(200, "'easel is already running in this tab'", "text/javascript")
                     S.bookmark_seen = q.get("bookmark")
                     S.connected = True
@@ -4660,29 +4662,38 @@ class Server:
                         return self.reply(200)
                     if url.path == "/bundle":
                         bundle = json.loads(self.body().decode("utf-8"))
-                        try:
-                            need, keys = plan_unit(u, bundle)
-                        except Exception as e:
-                            u.error = f"planning failed: {e}\n{traceback.format_exc()}"
-                            return self.reply(200, json.dumps({"error": str(e)}), "application/json")
-                        # Saved after planning: a failed read keeps the last good data, and data from the wrong course is never saved.
-                        write_text(bundle_path(u.code), u.bundle_json, shared=True)
-                        S.t_files[u.code] = time.time()
-                        u.need_n = len(need)
-                        return self.reply(200, json.dumps({"need": need, "feedback": keys}), "application/json")
+                        with u.turn:
+                            if u.answer:
+                                return self.reply(200, u.answer, "application/json")
+                            try:
+                                need, keys = plan_unit(u, bundle)
+                            except Exception as e:
+                                u.error = f"planning failed: {e}\n{traceback.format_exc()}"
+                                return self.reply(200, json.dumps({"error": str(e)}), "application/json")
+                            # Saved after planning: a failed read keeps the last good data, and data from the wrong course is never saved.
+                            write_text(bundle_path(u.code), u.bundle_json, shared=True)
+                            S.t_files[u.code] = time.time()
+                            u.need_n = len(need)
+                            u.answer = json.dumps({"need": need, "feedback": keys})
+                        return self.reply(200, u.answer, "application/json")
                     if url.path == "/file":
                         fid = q["id"]
                         if fid not in u.plan.fplan or u.plan.fplan[fid]["action"] != "download":
                             return self.reply(400)
                         n = int(self.headers.get("Content-Length") or 0)
                         dst = u.staging / fid
-                        with open(dst, "wb") as f:
+                        part = u.staging / f"{fid}.{threading.get_ident()}.part"
+                        with open(part, "wb") as f:
                             while n > 0:
                                 chunk = self.rfile.read(min(n, 1 << 20))
                                 if not chunk:
                                     break
                                 f.write(chunk)
                                 n -= len(chunk)
+                        if n > 0:           # the connection broke. Half a file is no file, and the page sends it again.
+                            part.unlink()
+                            return None
+                        os.replace(part, dst)
                         if web_page(dst, (u.bundle.get("files") or {}).get(fid) or {}):
                             dst.unlink()
                             u.failed[fid] = "web page"
@@ -4698,12 +4709,14 @@ class Server:
                             S.busy += 1
                         try:
                             self.body()
-                            u.timing["files_s"] = round(time.time() - S.t_files.get(u.code, time.time()), 1)
-                            try:
-                                finalize(u)
-                            except Exception as e:
-                                # The summary shows the first line: the cause first, the traceback for report.txt after it.
-                                u.error = f"writing notes failed: {e.__class__.__name__}: {e}\n{traceback.format_exc()}"
+                            with u.turn:
+                                if not (u.done or u.error):
+                                    u.timing["files_s"] = round(time.time() - S.t_files.get(u.code, time.time()), 1)
+                                    try:
+                                        finalize(u)
+                                    except Exception as e:
+                                        # The summary shows the first line: the cause first, the traceback for report.txt after it.
+                                        u.error = f"writing notes failed: {e.__class__.__name__}: {e}\n{traceback.format_exc()}"
                         finally:
                             with S.busy_lock:
                                 S.busy -= 1
@@ -4939,7 +4952,8 @@ def loader_js(port, run_id):
     return ("await (async()=>{const P=%d,R='%s',C='%s';"
             "if(location.origin!==C)return 'WRONG_PAGE: open '+C+' in this tab first. This tab shows '+location.origin;"
             "let s='unknown';for(const n of['loopback-network','local-network-access']){try{s=(await navigator.permissions.query({name:n})).state;break}catch(e){}}"
-            "window.__easel=fetch('http://127.0.0.1:'+P+'/scrape.js?run='+R).then(r=>r.text()).then(t=>(0,eval)(t)).catch(e=>'ERR '+e);"
+            "const get=n=>fetch('http://127.0.0.1:'+P+'/scrape.js?run='+R+(n?'&again='+n:'')).then(r=>r.text()).catch(e=>{if(n>8)throw e;return new Promise(r=>setTimeout(r,1000)).then(()=>get(n+1))});"
+            "window.__easel=get(0).then(t=>(0,eval)(t)).catch(e=>'ERR '+e);"
             "return 'PERMISSION_'+s.toUpperCase()})()") % (port, run_id, ORIGIN)
 
 

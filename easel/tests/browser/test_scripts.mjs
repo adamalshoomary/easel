@@ -29,7 +29,8 @@ function tab(routes, posted, plan) {
   w.fetch = async (url, opts = {}) => {
     const u = new URL(url, ORIGIN);
     if (url.startsWith(SRV)) {
-      const body = opts.body;
+      const body = opts.body, gone = (plan && plan.breaks) || {};
+      if (gone[u.pathname] > 0) { gone[u.pathname]--; throw new TypeError("Failed to fetch"); }
       posted.push({path: u.pathname + u.search, body: typeof body === "string" ? body : null});
       if (u.pathname === "/bundle") return reply(200, plan || {need: [], feedback: []});
       return reply(200, "");
@@ -326,6 +327,33 @@ await test("q23: a host that refused a download without cookies gets cookies fir
   // three downloads run at once, so the first three try without cookies; the other three go straight to cookies
   assert.equal(tries.filter(t => t === "omit").length, 3);
   assert.equal(tries.filter(t => t === "include").length, 6);
+});
+
+await test("a short break in the network costs no file and no message to easel", async () => {
+  const routes = q23Canvas({nFiles: 3});
+  const broken = {600: 2, 601: 99};          // 600: both tries of one moment. 601: the network never comes back for it.
+  for (let i = 0; i < 3; i++) routes[`/files/${600 + i}/download`] = () => {
+    if (broken[600 + i]-- > 0) throw new TypeError("Failed to fetch");
+    return i === 2 ? reply(403, "no") : reply(200, "x");
+  };
+  const {posted, calls, bundle} = await runScrape(routes, {...unit, full: "first"}, {need: ["600", "601", "602"], feedback: [], breaks: {"/bundle": 1, "/file": 2, "/done": 1}});
+  assert.ok(bundle);
+  assert.deepEqual(posted.filter(p => p.path.startsWith("/file?")).map(p => new URLSearchParams(p.path.split("?")[1]).get("id")), ["600"]);
+  assert.deepEqual(posted.filter(p => p.path.startsWith("/file_failed")).map(p => new URLSearchParams(p.path.split("?")[1])).map(q => [q.get("id"), q.get("status")]).sort(), [["601", "0"], ["602", "403"]]);
+  assert.equal(calls.filter(c => c.startsWith("/files/601/")).length, 6);       // three rounds, with and without cookies
+  assert.equal(calls.filter(c => c.startsWith("/files/602/")).length, 2);       // Canvas said no, and easel does not ask again
+  assert.equal(JSON.parse(posted.find(p => p.path.startsWith("/done")).body).got, 1);
+});
+
+await test("the first contact with easel gets more tries", async () => {
+  const py = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const loader = execFileSync(py, ["-c", "import sys; sys.path.insert(0, sys.argv[1]); import easel; easel.set_origin(sys.argv[2]); sys.stdout.write(easel.loader_js(8765, 'r1'))", scripts, ORIGIN], {encoding: "utf8"});
+  const w = new JSDOM("<!doctype html>", {url: ORIGIN + "/", runScripts: "outside-only"}).window, asked = [];
+  w.fetch = async (url) => { asked.push(url); if (asked.length < 3) throw new TypeError("Failed to fetch"); return reply(200, "'easel started'"); };
+  assert.equal(await w.eval(loader.replace(/^await /, "").replaceAll("1000", "1")), "PERMISSION_UNKNOWN");
+  assert.equal(await w.__easel, "easel started");
+  assert.deepEqual(asked, ["", "&again=1", "&again=2"].map(x => "http://127.0.0.1:8765/scrape.js?run=r1" + x));
+  w.close();
 });
 
 await test("q24: a locked file keeps Canvas's reason and unlock time, and is never fetched without a link", async () => {

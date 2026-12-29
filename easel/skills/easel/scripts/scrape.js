@@ -7,7 +7,13 @@ const CFG = __CFG__;
 const SRV = CFG.server;
 const ORIGIN = location.origin;
 
-const post = (path, body, type) => fetch(SRV + path, {method: 'POST', body, headers: type ? {'Content-Type': type} : {}});
+// A short break in the network fails every request of that moment. The helper then gets the same message again.
+const post = async (path, body, type) => {
+  for (let i = 0; ; i++) {
+    try { return await fetch(SRV + path, {method: 'POST', body, headers: type ? {'Content-Type': type} : {}}); }
+    catch (e) { if (i >= 3 || !SRV.startsWith('http')) throw e; await sleep(1000 * (i + 1)); }
+  }
+};
 const log = (msg) => post('/log?run=' + CFG.run, String(msg)).catch(() => {});
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -677,14 +683,18 @@ async function scrapeUnit(U, course, timesP, t0) {
       // Canvas download links carry a verifier, and the file host refuses cookies from another site. Try without cookies
       // first. A host that refused that once in this run gets cookies first, and without cookies only if that fails.
       const host = new URL(meta.url, ORIGIN).host;
-      let fr = null;
-      for (const mode of omitRefused.has(host) ? ['include', 'omit'] : ['omit', 'include']) {
-        fr = await fetch(meta.url, {credentials: mode}).catch(() => null);
-        if (fr && fr.ok) break;
-        if (mode === 'omit') omitRefused.add(host);
+      let fr = null, blob = null;
+      for (let i = 0; i < 3 && !blob; i++) {
+        if (i) await sleep(1000 * (i + 1));
+        for (const mode of omitRefused.has(host) ? ['include', 'omit'] : ['omit', 'include']) {
+          fr = await fetch(meta.url, {credentials: mode}).catch(() => null);
+          if (fr && fr.ok) break;
+          if (mode === 'omit') omitRefused.add(host);
+        }
+        if (fr && !fr.ok) break;                                  // the host answered, and it said no
+        if (fr) blob = await fr.blob().catch(() => null);         // null: the network failed, so easel tries again
       }
-      if (!fr || !fr.ok) { failed.push(fid); await post(`/file_failed?unit=${U.unit}&id=${fid}&status=${fr ? fr.status : 0}&run=${CFG.run}`, ''); return; }
-      const blob = await fr.blob();
+      if (!blob) { failed.push(fid); await post(`/file_failed?unit=${U.unit}&id=${fid}&status=${fr && !fr.ok ? fr.status : 0}&run=${CFG.run}`, ''); return; }
       const pr = await post(`/file?unit=${U.unit}&id=${fid}&run=${CFG.run}`, blob, 'application/octet-stream');
       if (pr.ok) got++; else failed.push(fid);
     } catch (e) { failed.push(fid); await post(`/file_failed?unit=${U.unit}&id=${fid}&status=0&run=${CFG.run}`, String(e)).catch(() => {}); }

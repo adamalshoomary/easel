@@ -1,0 +1,2 @@
+# The files keep the same line ends on every computer, so a package built on Windows equals the published one.
+* text=auto eol=lf
