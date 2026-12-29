@@ -398,7 +398,7 @@ class Notes(unittest.TestCase):
         w.write_text(edited, encoding="utf-8")
         (T / "2 Assessments" / "My plan.md").write_text("See [the brief](old/brief.pdf).", encoding="utf-8")
         week = next((T / "3 Weeks").glob("*.md"))
-        week.write_text(week.read_text(encoding="utf-8") + "\n[my summary](lost.md)\n", encoding="utf-8")
+        week.write_bytes((week.read_text(encoding="utf-8") + "\n[my summary](lost.md)\n").replace("\n", "\r\n").encode("utf-8"))       # as an editor on Windows saves it
         b = make_bundle()
         b["modules"][2]["items"][0]["body_md"] = "Weights changed on Canvas."
         u = run_unit(b, self.root)

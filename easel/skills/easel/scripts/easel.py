@@ -2771,7 +2771,7 @@ def check_links(T: Path):
         for md in (base.glob("*.md") if d == "." else base.rglob("*.md")):
             if d == "." and not (md.name in INDEX_NAMES and index_is_ours(md)):
                 continue
-            t = read_text(md)
+            t = read_text(md).replace("\r\n", "\n")
             if re.search(r"\((?:FILE|NOTE|PATH):[^)]+\)", t) or TRANSCRIPT_RE.search(t):
                 leftovers.append(md.name)
             mine = t.find("\n" + MY_NOTES + "\n")
@@ -2896,7 +2896,7 @@ def last_updates(unit, bits):
         unit.earlier = unit.old.get("news")
         if unit.earlier is None:       # up to 5.1.4, the one line stood in the index only
             p = index_path(unit)
-            m = OWN_UPDATE.search(read_text(p)) if p.exists() else None
+            m = OWN_UPDATE.search(read_text(p).replace("\r\n", "\n")) if p.exists() else None
             unit.earlier = [x for x in ([m.group(0).split("\n")[2][2:]] if m else []) if not re.search(r"INCOMPLETE|no changes on Canvas|first run: ", x)]
     old = unit.earlier
     bits = [b for b in bits if not b.startswith("average on marked work")]
