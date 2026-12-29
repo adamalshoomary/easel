@@ -116,7 +116,7 @@ class LongPath(type(Path())):
 if LONG_PATHS:
     Path = LongPath
 
-VERSION = "5.1.4"
+VERSION = "6.0.0"
 REPO = "adamalshoomary/easel"
 # Updates come from the latest published release. EASEL_FROM points at another copy of the release files, for tests.
 RELEASE = (os.environ.get("EASEL_FROM") or "https://github.com/" + REPO + "/releases/latest/download").rstrip("/") + "/"
