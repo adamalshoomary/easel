@@ -54,7 +54,10 @@
         <button id="own-open" class="link">Something else</button>
         <button id="skip" class="link">Skip</button>
       </div>
-      <p id="place" class="place" hidden><span>Saved in <b id="folder"></b></span> <button id="change" class="link">Change folder</button></p>
+      <div id="place" class="place" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.8c0-.9.7-1.6 1.6-1.6h4.1l2 2.3h7.7c.9 0 1.6.7 1.6 1.6v8.1c0 .9-.7 1.6-1.6 1.6H5.1c-.9 0-1.6-.7-1.6-1.6z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        <span>Saved in <b id="folder"></b></span><button id="change" class="plain">Change folder</button>
+      </div>
       <button id="copy" class="go">Choose a folder and copy</button>
       <p id="folder-note" class="small mid">Pick your Obsidian vault, or make a new folder inside Documents.</p>
       <div class="foot"><label id="daily" class="daily"><input id="auto" type="checkbox" role="switch"><span></span>Update my notes every day</label>
