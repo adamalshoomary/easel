@@ -7010,6 +7010,156 @@ def bookmark_run(args, ask, root):
     return code
 
 
+# ---------------------------------------------------------------- easel's extension does the update (Q56)
+# A student can have easel in Chrome or Edge, with no Python and no second sign-in. Its extension writes one small file
+# into each notes folder that it keeps. The command finds that file, opens one page of the extension, and follows the
+# answer in .easel/last-update.json. When the extension is gone, the command updates the notes itself, as before.
+
+EXTENSION_STORE = "https://chromewebstore.google.com/detail/iaeenpkakfppecnkokmjdkapndnbeool"
+EXTENSION_LOOK_S = 15          # no answer yet: the page can be waiting for the student's OK for the folder
+EXTENSION_GIVE_UP_S = 120      # still no answer: the extension is not on this computer
+EXTENSION_SIGN_IN_S = 600
+EXTENSION_SILENT_S = 90        # a running update says so every 4 seconds
+EXTENSION_WHY = {"signin": "Canvas has signed you out. Sign in to Canvas in {browser}, then run easel again.",
+                 "network": "Canvas did not answer. Check the internet connection, then run easel again.",
+                 "folder": "{browser} needs your OK for the notes folder. Click the button on easel's page there, then run easel again.",
+                 "deep": "The notes folder sits too deep for {browser} on Windows. Choose a folder nearer the top on easel's page there."}
+
+
+def small_json(path):
+    try:
+        x = json.loads(path.read_text(encoding="utf-8"))
+        return x if isinstance(x, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def extension_entry(root: Path):
+    """What easel's extension says about a notes folder that it keeps, or None. A synced folder can hold the lines of
+    several computers. This one remembers which line is its own, and which lines never answered here."""
+    installs = {k: v for k, v in (small_json(root / ".easel" / "extension.json").get("installs") or {}).items()
+                if isinstance(v, dict) and re.fullmatch(r"[a-p]{32}", str(v.get("id"))) and v.get("browser") in ("Chrome", "Edge") and isinstance(v.get("units"), list)}
+    cfg = load_config()
+    if cfg.get("extension") in installs:
+        return installs[cfg["extension"]]
+    if set(installs) <= set(cfg.get("extension_silent") or []):
+        return None
+    return max(installs.values(), key=lambda v: str(v.get("updated")))
+
+
+def extension_keeps(args):
+    """Does the extension keep the folder that this run is about? A look before the folder is settled."""
+    home, cwd = Path.home().resolve(), Path.cwd().resolve()
+    for p in (args.root, None if cwd == home else cwd, load_config().get("root")):
+        if p and extension_entry(notes_folder(Path(p).expanduser().resolve())):
+            return True
+    return False
+
+
+def open_address(exe: Path, address):
+    """Open an address in the student's everyday Chrome or Edge, and leave the browser running."""
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    app = exe.parents[2] if sys.platform == "darwin" and exe.parent.name == "MacOS" and exe.parents[2].suffix == ".app" else None
+    if app and subprocess.run(["pgrep", "-x", exe.name], timeout=30, **quiet).returncode:
+        # A browser that a terminal starts has the terminal's rights to folders. So macOS starts it, and the address follows.
+        subprocess.run(["open", "-a", str(app)], timeout=30, **quiet)
+        time.sleep(3)
+    kw = dict(creationflags=0x00000008 | 0x00000200) if os.name == "nt" else dict(start_new_session=True)
+    subprocess.Popen([str(exe), address], **quiet, **kw)
+
+
+def extension_run(args, ask, root):
+    """The update through easel's extension. Returns the exit code, or None when easel has to update the notes itself."""
+    entry = extension_entry(root)
+    codes = [c.upper() for c in args.units]
+    if not entry or not set(codes) <= set(entry["units"]) or any((args.media, args.tidy, args.no_feedback, args.refresh_feedback, args.reset_edited, args.target)):
+        return None
+    name = entry["browser"]
+    own = os.environ.get("EASEL_CHROME")
+    exe = Path(own) if own else next((p for p in dict(zip(("Chrome", "Edge"), browser_places()))[name] if p.is_file()), None)
+    if not exe or not exe.is_file():
+        return None
+    ref, path = new_run_id(), root / ".easel" / "last-update.json"
+
+    def tell(text):
+        say(text if ask else "EXTENSION_STEP: " + text)
+
+    say(f"easel's extension updates the notes in {name}.")
+    try:
+        open_address(exe, f"chrome-extension://{entry['id']}/page.html#update={ref}&units={','.join(codes)}" + ("&full" if args.full else ""))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    t0, told, read, written = time.time(), set(), set(), set()
+    beat = (None, t0)
+    while True:
+        time.sleep(0.4)
+        now, a = time.time(), small_json(path)
+        state = a.get("state") if a.get("id") == ref else None
+        if state == "done":
+            break
+        if state == "waiting":
+            if "waiting" not in told:
+                told.add("waiting")
+                t0 = now
+                tell(str(a.get("step")))
+            if now - t0 > EXTENSION_SIGN_IN_S:
+                say("Nobody signed in to Canvas. Run easel again when you are at the computer.")
+                return 1
+        elif state == "running":
+            try:
+                stamp = path.stat().st_mtime_ns
+            except OSError:
+                stamp = None
+            if stamp and stamp != beat[0]:
+                beat = (stamp, now)
+            for code, stage in (a.get("units") or {}).items():
+                if stage in ("files", "done") and code not in read:
+                    read.add(code)
+                    say(f"{code}: read.")
+                if stage in ("done", "failed") and code not in written:
+                    written.add(code)
+                    say(f"{code}: notes written." if stage == "done" else f"{code}: failed.")
+            if now - beat[1] > EXTENSION_SILENT_S:
+                say(f"easel stopped in {name} before the update ended. Your notes are safe. Run easel again to finish it.")
+                return 1
+        elif now - t0 > EXTENSION_GIVE_UP_S:
+            cfg = load_config()
+            cfg.pop("extension", None)
+            cfg["extension_silent"] = sorted(small_json(root / ".easel" / "extension.json").get("installs") or {})
+            save_config(cfg)
+            say("easel's extension did not answer, so easel updates the notes itself.")
+            return None
+        elif now - t0 > EXTENSION_LOOK_S and "look" not in told:
+            told.add("look")
+            tell(f"Look at easel's page in {name}. If it has a button, click it, then choose \"Allow on every visit\". easel waits up to 2 minutes.")
+    if a.get("install"):
+        cfg = load_config()
+        if cfg.get("extension") != a["install"]:
+            save_config(dict(cfg, extension=a["install"], extension_silent=[]))
+    if a.get("why") in EXTENSION_WHY:
+        say(EXTENSION_WHY[a["why"]].format(browser=name))
+        return 1
+    if a.get("why"):
+        say(f"The update stopped in {name}: {a.get('summary')}. Your notes are safe. Run easel again.")
+        return 1
+    say("\n".join(line for line in str(a.get("summary")).splitlines() if "SCALE_NEEDED" not in line))
+    for x in a.get("problems") or []:
+        say(f"Needs you: {x}")
+    if a.get("scale_needed"):
+        say(f"Needs you: choose your grade scale on easel's page in {name}. Canvas does not show one.")
+    say(f"Notes: {root}")
+    return 0 if a.get("ok") else 1
+
+
+def about_extension(root):
+    """One line, one time on each computer, for a student who runs easel without its extension (Q67)."""
+    cfg = load_config()
+    if cfg.get("extension_told") or small_json(root / ".easel" / "extension.json"):
+        return None
+    save_config(dict(cfg, extension_told=TODAY))
+    return f"NEW: easel for Chrome and Edge updates these notes by itself, with no terminal and no extra sign-in: {EXTENSION_STORE}"
+
+
 # ---------------------------------------------------------------- runs that an agent follows (Q30)
 # An agent's command stops after a few minutes, and the agent sees its output only at the end. With --background,
 # `run` starts the update as a program of its own and prints its lines as they come. The command returns when the
@@ -7017,7 +7167,7 @@ def bookmark_run(args, ask, root):
 # prints the lines that came since, the same way.
 
 BACKGROUND_MAX = 540                   # seconds: under the 10 minutes that Claude Code allows one command
-STUDENT_STEP = ("BOOKMARK_CLICK:",)    # a line that the agent passes to the student at once
+STUDENT_STEP = ("BOOKMARK_CLICK:", "EXTENSION_STEP:")    # a line that the agent passes to the student at once
 
 
 def background_dir(bid):
@@ -7127,8 +7277,9 @@ def cmd_run(args):
             say(msg)
         return start_background(args)
     bookmark = bool(load_config().get("bookmark"))
-    # A bookmark run uses the student's own Chrome, so it needs neither easel's Chrome nor a keyring.
-    exe, extra = (None, []) if bookmark else chrome_or_stop()
+    # A bookmark run uses the student's own Chrome, so it needs neither easel's Chrome nor a keyring. Nor does the extension.
+    kept = extension_keeps(args)
+    exe, extra = (None, []) if bookmark or kept else chrome_or_stop()
     lock = RunLock()
     if not lock.take():
         say(BUSY)
@@ -7141,10 +7292,19 @@ def cmd_run(args):
             say(BUSY)
             return 2
         print_plan(root, units, msg)
+        code = extension_run(args, ask, root)
+        if code is not None:
+            return code
         if bookmark:
             code = bookmark_run(args, ask, root)
         else:
+            if kept:
+                exe, extra = chrome_or_stop()
             code = run_in_chrome(args, ask, exe, extra, root, units)
+        if code == 0:
+            line = about_extension(root)
+            if line:
+                say(line if not ask else line[len("NEW: "):])
         if code == 0 and not ask and is_installed_copy() and path_unanswered():
             say(path_question())
         return code

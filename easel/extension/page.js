@@ -1,17 +1,17 @@
 // easel's page: find Canvas once, take this semester's units, choose a folder, copy.
-import {get, set, channel, answer} from './store.js';
+import {get, set, channel, answer, keep, BROWSER} from './store.js';
 
 const $ = (id) => document.getElementById(id);
 const PARTS = ['find', 'connect', 'signin', 'blocked', 'ready', 'running'];
 const tell = async (name, more) => { const r = await chrome.runtime.sendMessage({to: 'background', name, ...more}); if (r && r.error) throw new Error(r.error); return r && r.value; };
 const VIEWER = 'https://*.instructure.com/*';        // Canvas's document viewer, which holds marked feedback
 const sites = (canvas) => ({origins: [canvas + '/*', VIEWER]});
-const BROWSER = (navigator.userAgentData?.brands || []).some(b => b.brand === 'Microsoft Edge') ? 'Edge' : 'Chrome';       // the page names the browser that it runs in
 
 let S = (await get('settings')) || {canvas: null, units: [], auto: true};
 let folder = await get('folder') || null, good = await get('good') || null, problem = null;
 let courses = [], all = false;
 let asked = null;          // the update that an agent or a terminal asked for, until it starts
+let mine = null, next = null;          // the one that this page started for them, and one that waits for another update to end
 const paints = (await get('paint')) || {};
 const bus = channel();
 const save = async () => { await set('settings', S); bus.postMessage({kind: 'settings'}); };          // another easel page takes it over
@@ -261,6 +261,7 @@ async function choose() {
   }
   // The folder of one unit holds .easel. The student wants the folder above it.
   if (await h.getDirectoryHandle('.easel').then(d => d.getFileHandle('manifest.json')).then(() => true, () => false)) { problem = {title: 'Choose the folder above', text: `${h.name} is the folder of one unit. Choose the folder that holds all your units.`}; drawReady(); return false; }
+  if (folder && !await folder.isSameEntry(h)) await keep(folder, null);
   folder = h; problem = null; await set('folder', h);
   return true;
 }
@@ -270,9 +271,11 @@ async function copy(options) {
   if (!await allowed()) { finished({why: 'folder'}); return drawReady(); }
   problem = null; all = false;
   await tell('auto', {on: S.auto});
-  if (asked) { options = {...options, ...asked.options, asked: asked.id}; asked = null; }
-  progress({stage: 'start', units: Object.fromEntries(S.units.map(u => [u.code, {stage: 'read'}]))});
-  await tell('start', {options});
+  if (asked) { options = {...options, ...asked.options, asked: asked.id}; mine = asked.id; asked = null; }
+  const only = options.only && S.units.filter(u => options.only.includes(u.code));
+  progress({stage: 'start', units: Object.fromEntries((only && only.length ? only : S.units).map(u => [u.code, {stage: 'read'}]))});
+  const r = await tell('start', {options});
+  if (r && r.busy && options.asked) next = options;          // the daily update is on. This one starts after it.
 }
 /** `page.html#update=ID` starts an update with no click, when the first copy is done and Chrome still allows the folder.
  *  Otherwise the page shows the one step that is missing, and the update starts after it. No web page can open this address. */
@@ -337,14 +340,21 @@ async function useScale(text) { S.scale = text; await save(); await copy({scale:
 
 bus.onmessage = async ({data}) => {
   if (data.kind === 'progress') progress(data);
-  if (data.kind === 'finished') { good = await get('good') || null; S = (await get('settings')) || S; finished(data.last); await open(); }
+  if (data.kind === 'finished') {
+    if (next) { const o = next; next = null; await tell('start', {options: o}); return; }
+    good = await get('good') || null; S = (await get('settings')) || S; finished(data.last); await open();
+    // An agent or a terminal opened this tab. It closes by itself when the student has nothing to do in it.
+    if (mine && data.last.asked === mine && data.last.ok && !data.last.scale) setTimeout(async () => { const t = await chrome.tabs.getCurrent(); if (t) await chrome.tabs.remove(t.id); }, 1500);
+    if (mine && data.last.asked === mine) mine = null;
+  }
   if (data.kind === 'seen') await open();
   if (data.kind === 'settings') { S = (await get('settings')) || S; folder = await get('folder') || folder; if (!$('ready').hidden) drawReady(); }
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('signin').hidden) open(); });
 const ask = new URLSearchParams(location.hash.slice(1));
 if (ask.has('update')) {
-  asked = {id: ask.get('update'), options: ask.has('full') ? {full: true} : {}};
+  const only = (ask.get('units') || '').toUpperCase().split(',').filter(Boolean);
+  asked = {id: ask.get('update'), options: {...(ask.has('full') && {full: true}), ...(only.length && {only})}};
   history.replaceState(null, '', location.pathname);            // a reload must not start another one
 }
 finished(await get('last'));

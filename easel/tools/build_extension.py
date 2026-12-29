@@ -2,11 +2,11 @@
 """Build the Chrome extension folder.
 
     (cd easel/tests/browser && npm install)
-    python3 easel/tools/build_extension.py OUT_DIR [--pyodide DIR] [--zip FILE]
+    python3 easel/tools/build_extension.py OUT_DIR [--pyodide DIR] [--zip FILE] [--local]
 
 DIR is the `pyodide` package from npm. The first line puts it in easel/tests/browser/node_modules. The build copies easel.py unchanged and wraps scrape.js and
 viewer.js in a function, because an extension page has no Canvas address, cookies or window of its own.
-FILE is the package for Google's store.
+FILE is the package for Google's store. --local is for Load unpacked on one computer: easel keeps the ID that it has in the store.
 Standard library only.
 """
 import argparse
@@ -29,8 +29,13 @@ PYODIDE = {
     "pyodide-lock.json": "5dc2fc119108bc148c7457dc86e7675b5c87e1cafd420b9c34c1eaef7b36c010",
 }
 
+# The store's public key for easel. Chrome makes the ID iaeenpkakfppecnkokmjdkapndnbeool from it.
+STORE_KEY = ("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3mrla9thXvQjjvItoQxlgxw0rZD39Cx5JA3TOlomb6DT1P9hR8/kYj//OzW3k/vXrphy7ilxK+o1"
+             "pSU/9Kj9GL7PBvdVcW4kapPOw7ZrjdfR5gSBZNIL81zDjmS5VLYUbJisY+NSeLqQWa+NDSKLmCo4q3cYY3yR62vxn6/KF02DA3RDIqUrolGyj3otfEkxh3cR"
+             "U2gF1E8ZLaIAf+HkK97aQsABPs/z/2OTXEs2exyZj73lTjagEMuBjUF29bJUkYnUlYmt8CoKd//uJzJbVdTEjZaRDVF3diq8rttP2X/LxmpRoFhu8uMEUoUvTuXS9y12jrBNct/hvJQVxjwuTQIDAQAB")
 
-def build(out, pyodide):
+
+def build(out, pyodide, local=False):
     if out.exists():
         for f in out.iterdir():
             shutil.rmtree(f) if f.is_dir() else f.unlink()
@@ -54,6 +59,9 @@ def build(out, pyodide):
     sys.path.insert(0, str(KIT))
     import easel
     (out / "scales.json").write_text(json.dumps(easel.SCALES), encoding="utf-8")       # the examples that the command offers
+    if local:
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        (out / "manifest.json").write_text(json.dumps(dict(m, key=STORE_KEY), indent=2), encoding="utf-8")
 
 
 def pack(folder, out):
@@ -68,8 +76,11 @@ if __name__ == "__main__":
     ap.add_argument("out", type=Path)
     ap.add_argument("--pyodide", type=Path, default=HERE / "tests" / "browser" / "node_modules" / "pyodide")
     ap.add_argument("--zip", type=Path)
+    ap.add_argument("--local", action="store_true")
     a = ap.parse_args()
-    build(a.out, a.pyodide)
+    if a.zip and a.local:
+        ap.error("the store takes no package that names its own key")
+    build(a.out, a.pyodide, a.local)
     if a.zip:
         pack(a.out, a.zip)
     print(f"{a.out}: {sum(f.stat().st_size for f in a.out.rglob('*') if f.is_file()) / 1e6:.1f} MB")

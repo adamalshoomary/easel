@@ -6,6 +6,8 @@ folder window. The test copy holds the permission from the start, and the folder
 The extension carries Python for the browser. `npm install` in easel/tests/browser puts it there. Without it, or without
 Google Chrome, the test is skipped, unless EASEL_NEED_CHROME is set, as in CI.
 """
+import base64
+import hashlib
 import json
 import os
 import shutil
@@ -66,6 +68,11 @@ class StorePackage(unittest.TestCase):
         self.assertNotIn("host_permissions", m)
         for icon in m["icons"].values():
             self.assertIn(icon, names)
+        self.assertNotIn("key", m)
+        lab.build_extension.build(top / "local", PYODIDE, local=True)
+        key = base64.b64decode(json.loads((top / "local" / "manifest.json").read_text(encoding="utf-8"))["key"])
+        ident = "".join(chr(97 + int(c, 16)) for c in hashlib.sha256(key).hexdigest()[:32])
+        self.assertTrue(easel.EXTENSION_STORE.endswith("/" + ident), "a local copy has the ID that the command and the skill name")
 
 
 class Extension(unittest.TestCase):
@@ -127,7 +134,7 @@ class Extension(unittest.TestCase):
 
     # ---- the notes
     def notes(self):
-        files = self.lab.pull(self.page, "Uni notes")
+        files = {k: v for k, v in self.lab.pull(self.page, "Uni notes").items() if not k.startswith(".easel/")}       # for the easel command (Q56)
         self.assertTrue(files and all(k.startswith(lab.UNIT + "/") for k in files), sorted(files)[:3])
         return {k[len(lab.UNIT) + 1:]: v for k, v in files.items() if "/.easel/" not in k}
 
@@ -259,6 +266,78 @@ class Extension(unittest.TestCase):
         self.page = p = L.page()
         self.assertTrue(L.go(p)["ok"])
         self.assertSame(want[0], dict(self.notes(), **{"INDEX.md": want[0]["INDEX.md"]}))
+
+    # ---- the easel command and agents
+    def small(self, p, name, folder="Uni notes"):
+        """One of the small files in .easel in the notes folder."""
+        s = self.lab.js(p, "(async()=>{try{const r=await navigator.storage.getDirectory();return await (await (await (await (await r.getDirectoryHandle(%s)).getDirectoryHandle('.easel')).getFileHandle(%s)).getFile()).text()}catch{return ''}})()" % (json.dumps(folder), json.dumps(name)))
+        return json.loads(s) if s else {}
+
+    def ask(self, ref, more=""):
+        """What the command does: it opens one address of the extension. Returns the new tab."""
+        return self.lab.c.call("Target.createTarget", {"url": f"chrome-extension://{self.lab.id}/page.html#update={ref}{more}"})["targetId"]
+
+    def answer(self, p, ref, state, limit=60):
+        end, seen = time.time() + limit, []
+        while time.time() < end:
+            a = self.small(p, "last-update.json")
+            if a.get("id") == ref:
+                seen.append(a)
+                if a["state"] == state:
+                    return a, seen
+            time.sleep(.05)
+        self.fail(f"no {state!r} for {ref}: {seen[-1:]}")
+
+    def test_the_command_asks_for_an_update(self):
+        """Q56: no click, an answer in the notes folder, and a tab that closes by itself."""
+        L = self.begin()
+        p = L.page()
+        L.setup(p, self.site.origin, folder="Uni notes")
+        self.assertTrue(L.go(p)["ok"])
+        lines = self.small(p, "extension.json")["installs"]
+        (me, line), = lines.items()
+        self.assertEqual({k: line[k] for k in ("id", "browser", "units")}, {"id": L.id, "browser": "Chrome", "units": ["EAS101"]})
+
+        tab = self.ask("one", "&units=EAS101&full")
+        done, seen = self.answer(p, "one", "done")
+        self.assertTrue(done["ok"] and "full read" in done["summary"], done)
+        self.assertEqual(done["install"], me)
+        self.assertTrue(any(a["state"] == "running" and "EAS101" in a["units"] for a in seen), seen)
+        end = time.time() + 10
+        while any(x["targetId"] == tab for x in L.pages()) and time.time() < end:
+            time.sleep(.1)
+        self.assertFalse(any(x["targetId"] == tab for x in L.pages()), "the tab closes by itself")
+
+        # The daily update is on when the command asks. Its own update follows.
+        self.site.hold(f"/api/v1/courses/{fake_canvas.CID}/assignment_groups")
+        L.start(p)
+        self.assertTrue(self.site.held.wait(30))
+        self.ask("two", "&units=EAS101")
+        time.sleep(1.5)
+        self.assertNotEqual(self.small(p, "last-update.json")["id"], "two")
+        self.site.release()
+        self.assertTrue(self.answer(p, "two", "done")[0]["ok"])
+
+        # Signed out: one step for the student, and then it goes on by itself.
+        self.site.signed_in = False
+        tab = self.ask("three", "&units=EAS101")
+        self.assertIn("Sign in to Canvas", self.answer(p, "three", "waiting")[0]["step"])
+        self.site.signed_in = True
+        L.js(L.attach(tab), "document.dispatchEvent(new Event('visibilitychange'));1")
+        self.assertTrue(self.answer(p, "three", "done")[0]["ok"])
+
+        # Another folder: the old one no longer says that easel keeps it.
+        self.page = p
+        L.js(p, "location.reload()")
+        self.until("ready", 30)
+        L.js(p, "window.showDirectoryPicker=async()=>(await navigator.storage.getDirectory()).getDirectoryHandle('New notes',{create:true})")
+        self.click("#change")
+        end = time.time() + 10
+        while self.small(p, "extension.json")["installs"] and time.time() < end:
+            time.sleep(.1)
+        self.assertEqual(self.small(p, "extension.json")["installs"], {})
+        self.update()
+        self.assertEqual(list(self.small(p, "extension.json", "New notes")["installs"]), [me])
 
     # ---- Windows
     def long_names(self):

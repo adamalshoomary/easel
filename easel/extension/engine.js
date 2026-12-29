@@ -1,5 +1,5 @@
 // One update, out of sight: reads Canvas with scrape.js, gives the data to the note writer (worker.js), and tells the page.
-import {get, set, channel, answer} from './store.js';
+import {get, set, channel, answer, keep} from './store.js';
 import {scrape} from './scrape.gen.js';
 import {view} from './viewer.gen.js';
 
@@ -73,16 +73,20 @@ async function run(options) {
   const settings = await get('settings'), folder = await get('folder');
   const id = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
   now = {kind: 'progress', scale: !!options.scale, run: id, auto: !!options.auto, stage: 'start', units: {}};
-  for (const u of settings.units) now.units[u.code] = {stage: 'read', name: u.name, need: 0, got: 0};
+  const some = options.only ? settings.units.filter(u => options.only.includes(u.code)) : [], units = some.length ? some : settings.units;
+  for (const u of units) now.units[u.code] = {stage: 'read', name: u.name, need: 0, got: 0};
   const tell = (unit, m) => {
     if (m.log) return;
     const x = unit ? now.units[unit] : now;
     for (const [k, v] of Object.entries(m)) x[k] = k === 'got' ? (x.got || 0) + v : v;
     page.postMessage(now);
   };
-  let w = null;
+  // Who asked for this update hears from it every few seconds, so a browser that closed does not keep them waiting.
+  let w = null, beat = 0, said = Promise.resolve();
+  const running = () => { said = said.then(() => answer(folder, {id: options.asked, state: 'running', units: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.stage]))})); return said; };
   const end = async (r) => {
-    const last = {at: Date.now(), run: id, auto: !!options.auto, seconds: secs(), ...r};
+    const last = {at: Date.now(), run: id, auto: !!options.auto, asked: options.asked || null, seconds: secs(), ...r};
+    clearInterval(beat); await said;
     await set('last', last);
     if (options.asked) await answer(folder, {id: options.asked, state: 'done', ok: !!r.ok, why: r.why || null, summary: r.text || r.error || '', scale_needed: !!r.scale, problems: r.problems || []});
     await set('history', [last, ...((await get('history')) || [])].slice(0, 30));
@@ -90,7 +94,7 @@ async function run(options) {
     await ask('finished', {last});         // the background script closes this page, then tells easel's page
   };
   try {
-    if (options.asked) await answer(folder, {id: options.asked, state: 'running'});
+    if (options.asked) { await running(); beat = setInterval(running, 4000); }
     tell(null, {stage: 'start'});
     if (!folder || await folder.queryPermission({mode: 'readwrite'}) !== 'granted') return await end({ok: false, why: 'folder'});
     w = writer();
@@ -100,7 +104,7 @@ async function run(options) {
       const r = await w.call('scale', {text: options.scale}), wrong = Object.values(r).flatMap(f => f ? [...f.clash, ...f.failed] : []);
       return await end({ok: !wrong.length, scaled: true, units: [], problems: wrong});
     }
-    const began = w.call('begin', {run: id, canvas: settings.canvas, units: settings.units, full: options.full, media: settings.media});
+    const began = w.call('begin', {run: id, canvas: settings.canvas, units, full: options.full, media: settings.media});
     began.catch(() => {});
     const s = await signedIn(settings.canvas);
     if (s !== 200) return await end({ok: false, why: s === 401 ? 'signin' : 'network', status: s});
@@ -123,6 +127,7 @@ async function run(options) {
       problems.push(k === 'clash' ? `${c}: you saved ${file} during the update, so easel left it` : `${c}: ${file} did not save (${why.join(': ')})`);
     }
     const r = await w.call('finish', {});
+    if (r.units.some(u => u.ok)) await keep(folder, settings.units.map(u => u.code));
     await end({ok: r.units.every(u => u.ok) && !problems.length, scale: /SCALE_NEEDED/.test(r.text), text: r.text, units: r.units, logs: r.logs, problems, times, marks: r.marks,
       flush: Object.fromEntries(Object.entries(now.units).map(([c, u]) => [c, u.flush && {...u.flush}]))});
   } catch (e) {
