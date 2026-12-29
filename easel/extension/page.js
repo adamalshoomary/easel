@@ -297,7 +297,7 @@ $('more').onclick = async () => { all = true; $('more').textContent = 'Loading';
 $('auto').onchange = async () => { S.auto = $('auto').checked; await save(); await tell('auto', {on: S.auto}); };
 
 function progress(m) {
-  const lead = m.scale ? 'Working out the marks you need.' : m.waits ? 'The easel command is updating these notes. This update follows it.' : `You can close this tab. Keep ${BROWSER} open.`;
+  const lead = m.scale ? 'Working out the marks you need.' : m.waits ? `${m.waits === 'other' ? 'easel in another browser' : 'The easel command'} is updating these notes. This update follows it.` : `You can close this tab. Keep ${BROWSER} open.`;
   if ($('running').hidden) { show('running', good ? 'Updating your notes' : 'Copying your units', lead); $('bars').replaceChildren(); } else if ($('lead').textContent !== lead) $('lead').replaceChildren(lead);
   for (const [code, u] of Object.entries(m.units)) {
     let li = $('bars').querySelector(`[data-code="${CSS.escape(code)}"]`);

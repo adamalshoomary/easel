@@ -1,5 +1,5 @@
 // One update, out of sight: reads Canvas with scrape.js, gives the data to the note writer (worker.js), and tells the page.
-import {get, set, channel, answer, keep, commandBusy} from './store.js';
+import {get, set, channel, answer, keep, commandBusy, othersBusy} from './store.js';
 import {scrape} from './scrape.gen.js';
 import {view} from './viewer.gen.js';
 
@@ -102,12 +102,18 @@ async function run(options) {
   };
   try {
     if (gone.length) return await end({ok: false, why: 'units', error: gone.join(', ')});
-    await running(); beat = setInterval(running, 4000);
+    const free = !!folder && await folder.queryPermission({mode: 'readwrite'}) === 'granted', pause = (ms) => new Promise(r => setTimeout(r, ms));
     dog = setInterval(() => { if (performance.now() - moved > STUCK) end({ok: false, why: 'network'}); }, 5000);
     tell(null, {stage: 'start'});
-    if (!folder || await folder.queryPermission({mode: 'readwrite'}) !== 'granted') return await end({ok: false, why: 'folder'});
-    for (let n = 0; await commandBusy(folder); n++) { tell(null, {waits: true}); await new Promise(r => setTimeout(r, 1500)); }
-    tell(null, {waits: false});
+    if (!free) return await end({ok: false, why: 'folder'});
+    // One update at a time. When two start together, the later word stays in the file, and the other one waits.
+    do {
+      while (await othersBusy(folder)) { tell(null, {waits: 'other'}); await pause(1500); }
+      await running(); await pause(500);
+    } while (await othersBusy(folder));
+    beat = setInterval(running, 4000);
+    while (await commandBusy(folder)) { tell(null, {waits: 'command'}); await pause(1500); }
+    tell(null, {waits: ''});
     w = writer();
     if (options.scale) {
       // The scale changes the Grades notes only. They come from the data of the last update, so Canvas is not asked.

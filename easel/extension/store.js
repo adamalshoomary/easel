@@ -42,6 +42,8 @@ export async function answer(folder, words) {
 }
 /** The easel command is updating this folder itself, and says so every 4 seconds. Two updates at once would mix their notes. */
 export async function commandBusy(folder) { const c = await read(folder, 'command.json'); return !!c && Math.abs(Date.now() - c.at) < 20000; }
+/** easel is updating this folder in another browser, or on another computer that shares it. */
+export async function othersBusy(folder) { const a = await read(folder, 'last-update.json'); return !!a && a.state === 'running' && a.install !== await install() && Math.abs(Date.now() - a.at) < 20000; }
 /** extension.json says that easel's extension keeps this folder, and for which units. A synced folder can have easel on
  *  several computers, so each install has a line of its own. `units` null: the student chose another folder. */
 export async function keep(folder, units) {

@@ -396,6 +396,19 @@ class Extension(unittest.TestCase):
         self.assertGreater(self.asked(), n)
         self.assertEqual((self.small(p, "last-update.json")["state"], self.small(p, "last-update.json")["id"]), ("done", None))
 
+        # easel in another browser, or on another computer that shares the folder, is at work.
+        n, word = self.asked(), "JSON.stringify({state:'running',install:'another',at:Date.now()})"
+        self.write(p, "last-update.json", word)
+        L.start(p)
+        for _ in range(4):
+            time.sleep(1)
+            self.assertEqual(self.small(p, "last-update.json")["install"], "another", "easel does not write over the other one's word")
+            self.write(p, "last-update.json", word)
+        self.assertEqual(self.asked(), n)
+        self.write(p, "last-update.json", "JSON.stringify({state:'done',install:'another',at:Date.now()})")
+        self.assertTrue(L.wait(p)[1]["ok"])
+        self.assertGreater(self.asked(), n)
+
     def test_the_daily_update_after_an_update_of_one_unit(self):
         """An agent asks for one unit of two. The next daily update still comes a day after the last one of both."""
         L = self.begin()
